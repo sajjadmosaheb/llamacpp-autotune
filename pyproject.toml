@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llamacpp-autotune"
+version = "0.1.0"
+description = "Find the fastest llama.cpp server settings for your hardware and generate ready-to-run launchers."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "llamacpp-autotune contributors" }]
+keywords = ["llama.cpp", "gguf", "lm-studio", "moe", "cuda", "benchmark", "opencode", "local-llm"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: System :: Benchmark",
+]
+dependencies = []
+
+[project.scripts]
+llamacpp-autotune = "llamacpp_autotune.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["llamacpp_autotune*"]
