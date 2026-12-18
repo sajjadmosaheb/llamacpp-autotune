@@ -29,6 +29,11 @@ classifiers = [
 ]
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/sajjadmosaheb/llamacpp-autotune"
+Repository = "https://github.com/sajjadmosaheb/llamacpp-autotune"
+Issues = "https://github.com/sajjadmosaheb/llamacpp-autotune/issues"
+
 [project.scripts]
 llamacpp-autotune = "llamacpp_autotune.cli:main"
 
