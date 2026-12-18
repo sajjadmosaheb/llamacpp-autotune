@@ -62,18 +62,39 @@ class ModelScanTests(unittest.TestCase):
         self.assertIn("mmproj", model.mmproj.name.lower())
 
     def test_metadata_cache_round_trip(self) -> None:
-        write_gguf(self.tmp / "Cached-Q4_K_M.gguf", moe_metadata("Cached Model"), moe_tensors())
+        write_gguf(
+            self.tmp / "Cached-Q4_K_M.gguf",
+            moe_metadata("Cached Model"),
+            moe_tensors() + [("per_layer_token_embd.weight", (64, 64), 1)],
+        )
         cache_root = self.tmp / "cache"
         with mock.patch("llamacpp_autotune.models.cache_dir", return_value=cache_root):
             first = scan_models([self.tmp], use_cache=True)
             self.assertEqual(len(first.models), 1)
             self.assertEqual(first.parsed, 1)
             self.assertEqual(first.from_cache, 0)
+            self.assertTrue(first.models[0].has_ple)
             second = scan_models([self.tmp], use_cache=True)
             self.assertEqual(len(second.models), 1)
             self.assertEqual(second.parsed, 0)
             self.assertEqual(second.from_cache, 1)
             self.assertEqual(second.models[0].param_count, first.models[0].param_count)
+            self.assertTrue(second.models[0].has_ple)
+
+    def test_ple_tensor_in_later_shard_is_detected(self) -> None:
+        write_gguf(
+            self.tmp / "Split-00001-of-00002.gguf",
+            moe_metadata("Split PLE"),
+            [("blk.0.attn_q.weight", (64, 64), 1)],
+        )
+        write_gguf(
+            self.tmp / "Split-00002-of-00002.gguf",
+            moe_metadata("Split PLE"),
+            [("per_layer_token_embd.weight", (64, 64), 1)],
+        )
+        scan = scan_models([self.tmp], use_cache=False)
+        self.assertEqual(len(scan.models), 1)
+        self.assertTrue(scan.models[0].has_ple)
 
     def test_skips_unreadable_gguf(self) -> None:
         (self.tmp / "broken.gguf").write_bytes(b"not really gguf")

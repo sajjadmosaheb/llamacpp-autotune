@@ -13,7 +13,7 @@ from .gguf import GGUFError, GGUFInfo, quant_from_name, read_gguf
 from .util import cache_dir, file_signature, human_bytes, human_params, slugify
 
 SHARD_RE = re.compile(r"^(?P<base>.+?)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 
 @dataclass
@@ -33,6 +33,7 @@ class Model:
     efforts: List[str]
     kv_bytes_per_token_f16: Optional[int]
     mmproj: Optional[Path] = None
+    has_ple: bool = False
     error: str = ""
 
     @property
@@ -115,6 +116,7 @@ class Model:
             "efforts": self.efforts,
             "kv_bytes_per_token_f16": self.kv_bytes_per_token_f16,
             "mmproj": str(self.mmproj) if self.mmproj else None,
+            "has_ple": self.has_ple,
         }
 
     @classmethod
@@ -142,6 +144,7 @@ class Model:
             efforts=list(data.get("efforts") or []),
             kv_bytes_per_token_f16=data.get("kv_bytes_per_token_f16"),
             mmproj=Path(mmproj) if mmproj else None,
+            has_ple=bool(data.get("has_ple")),
         )
 
 
@@ -303,13 +306,16 @@ def scan_models(
         try:
             info = read_gguf(first)
             param_count = info.param_count
+            has_ple = info.has_ple
             if len(shards) > 1:
                 # Each shard repeats general.parameter_count (the total), so sum
                 # the actual tensor sizes instead of the declared metadata value.
                 param_count = sum(tensor.params for tensor in info.tensors)
                 for shard in shards[1:]:
                     try:
-                        param_count += sum(tensor.params for tensor in read_gguf(shard).tensors)
+                        shard_info = read_gguf(shard)
+                        param_count += sum(tensor.params for tensor in shard_info.tensors)
+                        has_ple = has_ple or shard_info.has_ple
                     except GGUFError:
                         pass
                 if not param_count:
@@ -330,6 +336,7 @@ def scan_models(
                 efforts=info.efforts,
                 kv_bytes_per_token_f16=info.kv_bytes_per_token_f16,
                 mmproj=_find_mmproj(first),
+                has_ple=has_ple,
             )
             result.models.append(model)
             new_cache[cache_key] = {"signatures": signatures, "data": model.to_cache()}

@@ -283,6 +283,11 @@ class GGUFInfo:
         return False
 
     @property
+    def has_ple(self) -> bool:
+        """Per-layer token embeddings (huge lookup tables in Gemma 4 / Qwen4)."""
+        return any("per_layer_token_embd" in tensor.name.lower() for tensor in self.tensors)
+
+    @property
     def efforts(self) -> List[str]:
         return parse_efforts(str(self.metadata.get("tokenizer.chat_template") or ""))
 
