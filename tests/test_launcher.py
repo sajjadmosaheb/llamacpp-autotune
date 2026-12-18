@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -207,6 +208,32 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("My Models", content)
         self.assertIn("http://127.0.0.1:8080/v1", content)
         self.assertIn("Only one model can run at a time", content)
+        self.assertIn("if port_in_use; then", content)
+        self.assertIn('/dev/tcp/127.0.0.1/8080', content)
+        self.assertIn("[ERROR] Port 8080 is already in use.", content)
+        readme = result.readme_path.read_text(encoding="utf-8")
+        self.assertIn("Run ./model-server.sh from a terminal", readme)
+
+    def test_linux_launcher_syntax(self) -> None:
+        from tests.test_entrypoints import _find_working_bash
+
+        bash = _find_working_bash()
+        if not bash:
+            self.skipTest("no working bash is available on this machine")
+        result = generate_launchers(
+            self.report,
+            out_dir=self.out,
+            port=8080,
+            alias="qwen4-35b-a3b",
+            target_os="linux",
+        )
+        proc = subprocess.run(
+            [bash, "-n", str(result.paths[0])],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_linux_launcher_quotes_vendor_dir(self) -> None:
         vendor = self.tmp / "vendor $lib `x`"

@@ -154,6 +154,24 @@ def _posix_launcher(
         "echo " + shlex.quote(f" Only one model can run at a time on port {port}."),
         "echo " + shlex.quote(" Stop any other llama-server before starting this one."),
         "echo",
+        "# Refuse to start when another server already listens on the shared port.",
+        "port_in_use() {",
+        f'  if (exec 3<>"/dev/tcp/127.0.0.1/{port}") 2>/dev/null; then',
+        "    return 0",
+        "  fi",
+        f'  if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -qE "[:.]{port}[[:space:]]"; then',
+        "    return 0",
+        "  fi",
+        f"  if command -v lsof >/dev/null 2>&1 && lsof -nP -iTCP:{port} -sTCP:LISTEN >/dev/null 2>&1; then",
+        "    return 0",
+        "  fi",
+        "  return 1",
+        "}",
+        "if port_in_use; then",
+        f'  echo "[ERROR] Port {port} is already in use." >&2',
+        '  echo "Stop the other server first. Only one model can run at a time." >&2',
+        "  exit 1",
+        "fi",
         f'if [[ ! -f {shlex.quote(str(model.path))} ]]; then',
         '  echo "[ERROR] model file not found" >&2',
         "  exit 1",
@@ -182,13 +200,17 @@ def _readme_text(
         if report.best_sample.tok_s
         else "not measured (dry run)"
     )
+    if launcher_name.endswith(".bat"):
+        how = f"Double-click {launcher_name}, or run it from a terminal."
+    else:
+        how = f"Run ./{launcher_name} from a terminal, or double-click it where your file manager allows."
     lines = [
         f"{model.name} ({model.quant})",
         "=" * 60,
         "",
         "How to start",
         "------------",
-        f"Double-click {launcher_name}, or run it from a terminal.",
+        how,
         "Keep the window open while OpenCode is using the model.",
         "Press Ctrl+C or close the window to stop the server.",
         "",
@@ -324,7 +346,10 @@ def print_summary(ui: Any, report: BenchmarkReport, result: LauncherResult) -> N
     ui.kv(rows)
     launcher_name = result.paths[0].name if result.paths else "model-server.bat"
     ui.hint("")
-    ui.hint(f"Start the server by double-clicking {launcher_name}.")
+    if launcher_name.endswith(".bat"):
+        ui.hint(f"Start the server by double-clicking {launcher_name}.")
+    else:
+        ui.hint(f"Start the server by running ./{launcher_name}.")
     ui.hint("Then connect with:")
     ui.hint(f"  Base URL : http://127.0.0.1:{result.port}/v1")
     ui.hint("  API key  : local (anything)")
