@@ -88,6 +88,22 @@ class ServerFlags:
     def reasoning_effort(self) -> bool:
         return self.has("--reasoning-effort")
 
+    @property
+    def moe_cache(self) -> bool:
+        return self.has("--moe-cache-mib")
+
+    @property
+    def override_tensor(self) -> bool:
+        return self.has("--override-tensor", "-ot")
+
+    @property
+    def load_mode(self) -> bool:
+        return self.has("--load-mode", "-lm")
+
+    @property
+    def spec_draft_n_max(self) -> bool:
+        return self.has("--spec-draft-n-max")
+
 
 @dataclass
 class RunConfig:
@@ -98,6 +114,11 @@ class RunConfig:
     flash_attn: bool = True
     threads: Optional[int] = None
     threads_batch: Optional[int] = None
+    moe_cache_mib: Optional[int] = None
+    spec_draft_n_max: Optional[int] = None
+    override_tensor: Optional[str] = None
+    lazy_mode: Optional[str] = None
+    load_mode: Optional[str] = None
     extra: List[str] = field(default_factory=list)
     label: str = ""
 
@@ -106,8 +127,18 @@ class RunConfig:
             offload = f"n-cpu-moe={self.n_cpu_moe}"
         else:
             offload = f"ngl={self.n_gpu_layers}"
+        if self.moe_cache_mib:
+            offload += f" + cache {self.moe_cache_mib} MiB"
         spec = self.spec_type if self.spec_type != "none" else "no-spec"
-        return f"{offload} · {spec} · kv {self.kv_type}"
+        if self.spec_draft_n_max is not None and "draft-mtp" in self.spec_type:
+            spec += f" (draft {self.spec_draft_n_max})"
+        parts = [offload, spec, f"kv {self.kv_type}"]
+        if self.override_tensor:
+            if "per_layer_token_embd" in self.override_tensor:
+                parts.append("PLE→CPU")
+            else:
+                parts.append(f"ot {self.override_tensor}")
+        return " · ".join(parts)
 
     def to_dict(self) -> Dict[str, Any]:
         return dataclasses.asdict(self)
@@ -153,6 +184,8 @@ def build_server_args(
     ]
     if model.is_moe and cfg.n_cpu_moe is not None and flags.n_cpu_moe:
         args += ["--n-cpu-moe", str(cfg.n_cpu_moe)]
+        if cfg.moe_cache_mib and flags.moe_cache:
+            args += ["--moe-cache-mib", str(cfg.moe_cache_mib)]
     if flags.flash_attn:
         args += ["-fa", "on" if cfg.flash_attn else "off"]
     if flags.cache_type and cfg.kv_type != "f16":
@@ -162,7 +195,11 @@ def build_server_args(
     if cfg.threads_batch:
         args += ["-tb", str(cfg.threads_batch)]
     if flags.lazy_mode:
-        args += ["-lzm", "auto"]
+        args += ["-lzm", cfg.lazy_mode or "auto"]
+    if cfg.load_mode and flags.load_mode:
+        args += ["--load-mode", cfg.load_mode]
+    if cfg.override_tensor and flags.override_tensor:
+        args += ["-ot", cfg.override_tensor]
     if mmproj and model.mmproj and (flags.mmproj or not flags.raw):
         args += ["--mmproj", str(model.mmproj)]
         # Keep the projector on the CPU: no extra VRAM and no text-speed hit.
@@ -176,8 +213,17 @@ def build_server_args(
         args.append("--metrics")
     if cfg.spec_type and cfg.spec_type != "none" and flags.spec_type:
         args += ["--spec-type", cfg.spec_type]
-        if "draft-mtp" in cfg.spec_type and flags.has("--spec-draft-n-max"):
-            args += ["--spec-draft-n-max", "3"]
+        if "draft-mtp" in cfg.spec_type and flags.spec_draft_n_max:
+            draft_max = cfg.spec_draft_n_max if cfg.spec_draft_n_max is not None else 3
+            args += ["--spec-draft-n-max", str(draft_max)]
+        if "ngram-mod" in cfg.spec_type:
+            for flag, value in (
+                ("--spec-ngram-mod-n-match", "24"),
+                ("--spec-ngram-mod-n-min", "48"),
+                ("--spec-ngram-mod-n-max", "64"),
+            ):
+                if flags.has(flag):
+                    args += [flag, value]
     args += ["--host", "127.0.0.1", "--port", str(port)]
     args += list(cfg.extra)
     return args

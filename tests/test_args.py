@@ -40,6 +40,15 @@ usage: llama-server [options]
 --alias ALIAS
 """
 
+ADVANCED_HELP = """
+-lm, --load-mode MODE
+-ot, --override-tensor <tensor name pattern>=<buffer type>,...
+--moe-cache-mib N
+--spec-ngram-mod-n-match N
+--spec-ngram-mod-n-min N
+--spec-ngram-mod-n-max N
+"""
+
 
 def make_model(tmp: Path) -> Model:
     path = tmp / "Tiny-Q4_K_M.gguf"
@@ -76,7 +85,7 @@ def make_system(physical: int, logical: int) -> SystemInfo:
 
 class ServerFlagsTests(unittest.TestCase):
     def test_parse_help(self) -> None:
-        flags = ServerFlags.parse(HELP)
+        flags = ServerFlags.parse(HELP + ADVANCED_HELP)
         self.assertTrue(flags.n_cpu_moe)
         self.assertTrue(flags.spec_type)
         self.assertTrue(flags.lazy_mode)
@@ -87,6 +96,10 @@ class ServerFlagsTests(unittest.TestCase):
         self.assertTrue(flags.metrics)
         self.assertTrue(flags.flash_attn)
         self.assertTrue(flags.cache_type)
+        self.assertTrue(flags.moe_cache)
+        self.assertTrue(flags.override_tensor)
+        self.assertTrue(flags.load_mode)
+        self.assertTrue(flags.spec_draft_n_max)
         self.assertTrue(flags.no_webui is False)
         self.assertTrue(flags.reasoning_effort is False)
 
@@ -96,6 +109,10 @@ class ServerFlagsTests(unittest.TestCase):
         self.assertFalse(flags.spec_type)
         self.assertFalse(flags.lazy_mode)
         self.assertFalse(flags.flash_attn)
+        self.assertFalse(flags.moe_cache)
+        self.assertFalse(flags.override_tensor)
+        self.assertFalse(flags.load_mode)
+        self.assertFalse(flags.spec_draft_n_max)
 
 
 class BuildArgsTests(unittest.TestCase):
@@ -214,6 +231,67 @@ class BuildArgsTests(unittest.TestCase):
             self.flags,
         )
         self.assertNotIn("--n-cpu-moe", args)
+
+    def test_advanced_flags_are_emitted_when_supported(self) -> None:
+        flags = ServerFlags.parse(HELP + ADVANCED_HELP)
+        cfg = self.cfg.replace(
+            spec_type="draft-mtp,ngram-mod",
+            spec_draft_n_max=1,
+            moe_cache_mib=8192,
+            override_tensor="per_layer_token_embd=CPU",
+            lazy_mode="on",
+            load_mode="mmap",
+        )
+        args = build_server_args(
+            Path("llama-server"),
+            self.model,
+            cfg,
+            32768,
+            8080,
+            "tiny",
+            flags,
+        )
+        self.assertEqual(args[args.index("--moe-cache-mib") + 1], "8192")
+        self.assertEqual(args[args.index("-ot") + 1], "per_layer_token_embd=CPU")
+        self.assertEqual(args[args.index("-lzm") + 1], "on")
+        self.assertEqual(args[args.index("--load-mode") + 1], "mmap")
+        self.assertEqual(args[args.index("--spec-draft-n-max") + 1], "1")
+        self.assertEqual(args[args.index("--spec-ngram-mod-n-match") + 1], "24")
+        self.assertEqual(args[args.index("--spec-ngram-mod-n-min") + 1], "48")
+        self.assertEqual(args[args.index("--spec-ngram-mod-n-max") + 1], "64")
+        self.assertIn("cache 8192 MiB", cfg.describe())
+        self.assertIn("PLE→CPU", cfg.describe())
+
+    def test_advanced_flags_are_not_emitted_when_unsupported(self) -> None:
+        legacy_flags = ServerFlags.parse(HELP)
+        cfg = self.cfg.replace(
+            spec_type="draft-mtp,ngram-mod",
+            spec_draft_n_max=1,
+            moe_cache_mib=8192,
+            override_tensor="per_layer_token_embd=CPU",
+            lazy_mode="on",
+            load_mode="mmap",
+        )
+        args = build_server_args(
+            Path("llama-server"),
+            self.model,
+            cfg,
+            32768,
+            8091,
+            "tiny",
+            legacy_flags,
+        )
+        for flag in (
+            "--moe-cache-mib",
+            "-ot",
+            "--load-mode",
+            "--spec-ngram-mod-n-match",
+            "--spec-ngram-mod-n-min",
+            "--spec-ngram-mod-n-max",
+        ):
+            self.assertNotIn(flag, args)
+        self.assertEqual(args[args.index("-lzm") + 1], "on")
+        self.assertEqual(args[args.index("--spec-draft-n-max") + 1], "1")
 
     def test_command_line_contains_server(self) -> None:
         text = command_line([str(Path("llama-server")), "-m", str(self.model.path)])
