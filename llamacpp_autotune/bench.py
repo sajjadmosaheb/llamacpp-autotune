@@ -92,6 +92,7 @@ class BenchOptions:
     log_dir: Path = field(default_factory=lambda: Path("autotune-out") / "logs")
     gpu_index: Optional[int] = None
     extra: List[str] = field(default_factory=list)
+    mmproj: bool = True
 
 
 @dataclass
@@ -392,6 +393,7 @@ class BenchContext:
             self.port,
             self.alias,
             self.flags,
+            mmproj=self.opts.mmproj,
         )
         log_path = self.log_dir / f"{timestamp()}-{slugify(cfg.label or 'run')}.log"
         sample = BenchSample(ok=False, config=cfg, log_path=log_path)
@@ -484,6 +486,8 @@ def run_benchmark(
     port: int = 8091,
 ) -> BenchmarkReport:
     started = time.monotonic()
+    if port == 8080:
+        raise AutotuneError("the benchmark port may not be 8080 (reserved for your running server)")
     flags = backend.flags or ServerFlags()
     if model.is_moe and not flags.n_cpu_moe:
         raise AutotuneError(

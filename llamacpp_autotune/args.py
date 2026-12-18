@@ -57,6 +57,14 @@ class ServerFlags:
         return self.has("--jinja")
 
     @property
+    def mmproj(self) -> bool:
+        return self.has("--mmproj")
+
+    @property
+    def mmproj_device(self) -> bool:
+        return self.has("--mmproj-device")
+
+    @property
     def no_mmproj(self) -> bool:
         return self.has("--no-mmproj")
 
@@ -155,8 +163,11 @@ def build_server_args(
         args += ["-tb", str(cfg.threads_batch)]
     if flags.lazy_mode:
         args += ["-lzm", "auto"]
-    if mmproj and model.mmproj:
+    if mmproj and model.mmproj and (flags.mmproj or not flags.raw):
         args += ["--mmproj", str(model.mmproj)]
+        # Keep the projector on the CPU: no extra VRAM and no text-speed hit.
+        if flags.mmproj_device:
+            args += ["--mmproj-device", "none"]
     elif flags.no_mmproj:
         args.append("--no-mmproj")
     if flags.jinja:

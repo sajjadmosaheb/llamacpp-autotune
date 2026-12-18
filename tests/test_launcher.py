@@ -24,6 +24,8 @@ HELP = """
 -lzm, --lazy-mode MODE
 --spec-type TYPE
 --jinja
+--mmproj FILE
+--mmproj-device DEVICE
 --no-mmproj
 --host HOST
 --port PORT
@@ -121,6 +123,9 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(len(result.paths), 1)
         path = result.paths[0]
         self.assertEqual(path.suffix, ".bat")
+        self.assertEqual(path.name, "model-server.bat")
+        self.assertEqual(path.parent, self.out / "qwen4-35b-a3b")
+        self.assertEqual(result.folder, self.out / "qwen4-35b-a3b")
         raw = path.read_bytes()
         self.assertTrue(raw.startswith(b"@echo off\r\n"))
         content = raw.decode("utf-8")
@@ -130,11 +135,59 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("My Models", content)
         self.assertIn("pause", content)
         self.assertIn("\r\n", content)
+        self.assertIn("Only one model can run at a time", content)
+        self.assertIn("Port 8080 is already in use", content)
         self.assertIsNotNone(result.config_path)
+        self.assertEqual(result.config_path, self.out / "qwen4-35b-a3b" / "report.json")
         payload = json.loads(result.config_path.read_text(encoding="utf-8"))
         self.assertEqual(payload["launcher"]["alias"], "qwen4-35b-a3b")
+        self.assertEqual(payload["launcher"]["folder"], str(self.out / "qwen4-35b-a3b"))
+        self.assertEqual(payload["launcher"]["mmproj"], False)
         self.assertEqual(payload["best"]["n_cpu_moe"], 17)
         self.assertEqual(payload["best_sample"]["tok_s"], 61.6)
+        self.assertIsNotNone(result.readme_path)
+        self.assertTrue(result.readme_path.is_file())
+        readme = result.readme_path.read_text(encoding="utf-8")
+        self.assertIn("Only one model can run at a time", readme)
+        self.assertIn("model-server.bat", readme)
+        self.assertIn("http://127.0.0.1:8080/v1", readme)
+
+    def test_windows_launcher_enables_mmproj_by_default(self) -> None:
+        projector = self.tmp / "mmproj-Tiny-f16.gguf"
+        projector.write_bytes(b"x")
+        self.report.model.mmproj = projector
+        result = generate_launchers(
+            self.report,
+            out_dir=self.out,
+            port=8080,
+            alias="qwen4-35b-a3b",
+            target_os="windows",
+        )
+        content = result.paths[0].read_text(encoding="utf-8")
+        self.assertTrue(result.mmproj)
+        self.assertIn("--mmproj " + str(projector), content)
+        self.assertIn("--mmproj-device none", content)
+        self.assertIn("Vision: on (projector on CPU)", content)
+        self.assertNotIn("--no-mmproj", content)
+        readme = result.readme_path.read_text(encoding="utf-8")
+        self.assertIn("Vision      : on (projector on CPU)", readme)
+
+    def test_windows_launcher_can_disable_mmproj(self) -> None:
+        projector = self.tmp / "mmproj-Tiny-f16.gguf"
+        projector.write_bytes(b"x")
+        self.report.model.mmproj = projector
+        result = generate_launchers(
+            self.report,
+            out_dir=self.out,
+            port=8080,
+            alias="qwen4-35b-a3b",
+            target_os="windows",
+            mmproj=False,
+        )
+        content = result.paths[0].read_text(encoding="utf-8")
+        self.assertFalse(result.mmproj)
+        self.assertNotIn("--mmproj ", content)
+        self.assertIn("--no-mmproj", content)
 
     def test_linux_launcher(self) -> None:
         result = generate_launchers(
@@ -146,12 +199,14 @@ class LauncherTests(unittest.TestCase):
         )
         path = result.paths[0]
         self.assertEqual(path.suffix, ".sh")
+        self.assertEqual(path.name, "model-server.sh")
         content = path.read_text(encoding="utf-8")
         self.assertTrue(content.startswith("#!/usr/bin/env bash\n"))
         self.assertIn("exec ", content)
         self.assertIn("--n-cpu-moe 17", content)
         self.assertIn("My Models", content)
         self.assertIn("http://127.0.0.1:8080/v1", content)
+        self.assertIn("Only one model can run at a time", content)
 
     def test_linux_launcher_quotes_vendor_dir(self) -> None:
         vendor = self.tmp / "vendor $lib `x`"

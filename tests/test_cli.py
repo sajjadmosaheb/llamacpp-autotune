@@ -177,11 +177,12 @@ class DryRunFlowTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 code = _run(args, ui)
         self.assertEqual(code, 0)
-        payload = json.loads((out_dir / "configs" / "tiny.json").read_text(encoding="utf-8"))
+        payload = json.loads((out_dir / "tiny" / "report.json").read_text(encoding="utf-8"))
         self.assertEqual(payload["best"]["extra"], ["--cpu-range", "0-11"])
-        launchers = list((out_dir / "launchers").glob("run-tiny.*"))
+        launchers = list((out_dir / "tiny").glob("model-server.*"))
         self.assertEqual(len(launchers), 1)
         self.assertIn("--cpu-range", launchers[0].read_text(encoding="utf-8"))
+        self.assertTrue((out_dir / "tiny" / "README.txt").is_file())
 
 
 class ArgumentTests(unittest.TestCase):

@@ -22,9 +22,9 @@ from .bench import (
 from .discover import Backend, Discovery, discover
 from .launcher import generate_launchers, print_summary
 from .models import Model, scan_models
-from .opencode import add_model, find_config, strip_jsonc
+from .opencode import add_model, find_config, load_config, strip_jsonc
 from .sysinfo import SystemInfo, collect_system
-from .ui import UI, init_console
+from .ui import C, UI, init_console
 from .util import (
     GIB,
     MIB,
@@ -36,7 +36,6 @@ from .util import (
     human_duration,
     human_params,
     port_in_use,
-    truncate,
 )
 
 
@@ -72,6 +71,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--yes", action="store_true", help="non-interactive; requires --model")
     parser.add_argument("--add-opencode", action="store_true", help="add the model to OpenCode config without asking")
     parser.add_argument("--no-opencode", action="store_true", help="never modify OpenCode config")
+    parser.add_argument(
+        "--no-mmproj",
+        action="store_true",
+        help="do not load the model's image/audio projector (text-only server)",
+    )
     parser.add_argument("--opencode-scope", choices=("global", "project"), default="global")
     parser.add_argument("--no-cache", action="store_true", help="ignore cached GGUF metadata")
     parser.add_argument("--no-color", action="store_true", help="disable ANSI colors")
@@ -122,44 +126,29 @@ def _print_backends(ui: UI, disc: Discovery) -> None:
         ui.warn("No model folders found. Use --models-dir or set GGUF_DIRS.")
 
 
-def _model_rows(ui: UI, models: Sequence[Model]) -> List[List[str]]:
-    rows = []
-    for index, model in enumerate(models, start=1):
-        moe = f"{model.expert_count}x{model.expert_used or '?'}" if model.is_moe else "-"
-        rows.append(
-            [
-                str(index),
-                truncate(model.name, 28),
-                model.quant or "?",
-                human_bytes(model.size_bytes),
-                human_params(model.param_count),
-                str(model.block_count or "?"),
-                moe,
-                _fmt_ctx(model.context_length),
-                "yes" if model.has_mtp else "-",
-            ]
-        )
-    return rows
+def _model_line(model: Model) -> str:
+    moe = f"MoE {model.expert_count}x{model.expert_used or '?'}" if model.is_moe else "dense"
+    bits = [model.quant or "?", human_bytes(model.size_bytes)]
+    if model.param_count:
+        bits.append(human_params(model.param_count))
+    bits.append(moe)
+    if model.context_length:
+        bits.append(f"ctx {_fmt_ctx(model.context_length)}")
+    if model.has_mtp:
+        bits.append("MTP")
+    if model.mmproj:
+        bits.append("vision")
+    return "  ·  ".join(bits)
 
 
 def _print_models(ui: UI, models: Sequence[Model]) -> None:
-    ui.table(
-        ["#", "Model", "Quant", "Size", "Params", "Layers", "MoE", "Ctx", "MTP"],
-        _model_rows(ui, models),
-        ["r", "l", "l", "r", "r", "r", "l", "r", "l"],
-    )
+    for index, model in enumerate(models, start=1):
+        number = ui.paint(f"{index:>2})", C.BOLD, C.CYAN)
+        print(f"  {number} {model.name}  ·  {_model_line(model)}")
 
 
 def _model_menu_items(models: Sequence[Model]) -> List[str]:
-    items = []
-    for index, model in enumerate(models, start=1):
-        moe = f"MoE {model.expert_count}x{model.expert_used or '?'}" if model.is_moe else "dense"
-        mtp = "  MTP" if model.has_mtp else ""
-        items.append(
-            f"{truncate(model.name, 30):<30} {model.quant:<8} {human_bytes(model.size_bytes):>10}  "
-            f"{human_params(model.param_count):>5}  {moe:<12}{mtp}"
-        )
-    return items
+    return [f"{model.name}  ·  {_model_line(model)}" for model in models]
 
 
 def _select_model(models: Sequence[Model], query: str) -> Model:
@@ -207,7 +196,7 @@ def _select_backend(working: Sequence[Backend], query: str) -> Backend:
 
 def _choose_ctx(ui: UI, model: Model, non_interactive: bool) -> int:
     trained = model.context_length or 32768
-    candidates = [value for value in (8192, 16384, 32768, 65536) if value <= trained]
+    candidates = [value for value in (8192, 16384, 32768, 65536, 131072) if value <= trained]
     if not candidates:
         candidates = [trained]
     if 32768 in candidates:
@@ -288,6 +277,54 @@ def _environment_warnings(system: SystemInfo, model: Model, launcher_port: int) 
     return warnings
 
 
+def _preflight(ui: UI, args: argparse.Namespace, launcher_port: int, warnings: Sequence[str]) -> bool:
+    """Explain what must be idle, then ask for explicit confirmation."""
+    if args.dry_run:
+        if warnings:
+            ui.section("safety", "environment check")
+            for warning in warnings:
+                ui.warn(warning)
+        ui.info("dry run: no server is started, so LM Studio can stay open.")
+        return True
+
+    ui.section("ready", "before the benchmark")
+    ui.kv(
+        [
+            ("Server port", f"{launcher_port} (fixed for the generated server)"),
+            ("Bench port", "a free port near 8091; 8080 is never used"),
+            ("One model", "only one llama-server can run at a time"),
+        ]
+    )
+    ui.info("1. In LM Studio, eject/unload every loaded model.")
+    ui.info("2. Close games, renders, OBS, and other GPU-heavy apps.")
+    ui.info("3. Leave the machine idle while the benchmark runs.")
+    if warnings:
+        ui.warn("Problems detected:")
+        for warning in warnings:
+            ui.warn(warning)
+
+    if args.force:
+        ui.warn("--force: continuing without confirmation.")
+        return True
+    if args.yes:
+        if warnings:
+            raise AutotuneError(
+                "Refusing to benchmark while the GPU is busy. "
+                "Stop the running server/apps, or pass --force."
+            )
+        return True
+
+    question = (
+        "Continue anyway? The benchmark will use the GPU."
+        if warnings
+        else "Is LM Studio empty and the GPU idle? Start the benchmark?"
+    )
+    if not ui.confirm(question, default=not warnings):
+        ui.info("cancelled")
+        return False
+    return True
+
+
 def _dry_run_report(
     model: Model,
     backend: Backend,
@@ -356,26 +393,37 @@ def _open_code_section(
     if args.no_opencode:
         ui.info("skipped (--no-opencode)")
         return
+    scope = args.opencode_scope
+    config_path = find_config(scope)
+    ui.info(f"Add this model to {config_path} as local/{alias}.")
+    ui.info("Only one model can run at a time; the entry always points at port 8080.")
     if args.add_opencode:
         do_add = True
     elif args.yes:
         do_add = False
     else:
-        do_add = ui.confirm(f"Add {alias} to the OpenCode config?", default=False)
+        do_add = ui.confirm(f"Add {alias} to the OpenCode config?", default=True)
     if not do_add:
         ui.info("skipped")
         return
 
-    scope = args.opencode_scope
-    config_path = find_config(scope)
-    if not config_path.is_file():
-        if not (args.yes or args.add_opencode):
-            if not ui.confirm(f"Create a new OpenCode config at {config_path}?", default=True):
-                return
-    else:
+    existing = False
+    if config_path.is_file():
+        try:
+            current = load_config(config_path)
+            providers = current.get("providers")
+            provider = providers.get("local") if isinstance(providers, dict) else None
+            models = provider.get("models") if isinstance(provider, dict) else None
+            existing = isinstance(models, dict) and alias in models
+        except AutotuneError:
+            pass
         original = config_path.read_text(encoding="utf-8")
         if strip_jsonc(original) != original.lstrip("\ufeff"):
             ui.warn("comments/trailing commas in the OpenCode config will be normalized (a backup is created).")
+    else:
+        if not (args.yes or args.add_opencode):
+            if not ui.confirm(f"Create a new OpenCode config at {config_path}?", default=True):
+                return
 
     output = min(16384, max(1024, report.ctx // 2))
     display_name = f"{model.name} {model.quant}".strip()
@@ -392,7 +440,8 @@ def _open_code_section(
         ui.info(f"backup: {backup}")
     if note:
         ui.warn(note)
-    ui.ok(f"added {ref} to {path}")
+    action = "updated" if existing else "added"
+    ui.ok(f"{action} {ref} in {path}")
     if model.efforts:
         variants = [e for e in model.efforts if e not in ("off", "none")]
         toggle = " + #none" if any(e in ("off", "none") for e in model.efforts) else ""
@@ -451,8 +500,8 @@ def _run(args: argparse.Namespace, ui: UI) -> int:
     if not scan.models:
         raise AutotuneError("No readable GGUF models found in: " + ", ".join(str(p) for p in disc.model_dirs))
 
-    _print_models(ui, scan.models)
     if args.list:
+        _print_models(ui, scan.models)
         return 0
 
     if args.model:
@@ -460,7 +509,10 @@ def _run(args: argparse.Namespace, ui: UI) -> int:
     elif args.yes:
         raise AutotuneError("--yes requires --model (path, name substring or list index)")
     else:
-        choice = ui.menu("Select a model:", _model_menu_items(scan.models))
+        choice = ui.menu(
+            "Which model do you want to build a server for?",
+            _model_menu_items(scan.models),
+        )
         if choice is None:
             return 0
         model = scan.models[choice]
@@ -494,6 +546,18 @@ def _run(args: argparse.Namespace, ui: UI) -> int:
         ]
     )
 
+    mmproj_enabled = bool(model.mmproj) and not args.no_mmproj
+    if model.mmproj:
+        if args.no_mmproj:
+            ui.info("image input: off (--no-mmproj)")
+        elif flags and not flags.mmproj and flags.raw:
+            ui.warn("this backend does not advertise --mmproj; image input will be off.")
+            mmproj_enabled = False
+        else:
+            ui.info(f"image input: on (projector on CPU: {model.mmproj.name})")
+    else:
+        ui.info("image input: off (no mmproj file next to the model)")
+
     if args.ctx is not None:
         ctx = args.ctx
     else:
@@ -512,28 +576,16 @@ def _run(args: argparse.Namespace, ui: UI) -> int:
     launcher_port = args.port
     if not (1 <= launcher_port <= 65535):
         raise AutotuneError(f"invalid --port {launcher_port}")
-    bench_port = args.bench_port
-    if bench_port == 8080:
+    if args.bench_port == 8080:
         raise AutotuneError("--bench-port may not be 8080 (reserved for your running server)")
-    if bench_port == launcher_port:
-        bench_port = find_free_port(launcher_port + 1, avoid={8080, launcher_port})
+    bench_port = find_free_port(args.bench_port, avoid={8080, launcher_port})
     gpu_index = args.gpu if args.gpu is not None else (0 if system.gpus else None)
     if gpu_index is not None and system.gpus and not (0 <= gpu_index < len(system.gpus)):
         raise AutotuneError(f"--gpu {gpu_index} is out of range (detected {len(system.gpus)} GPU(s))")
 
     warnings = _environment_warnings(system, model, launcher_port)
-    if warnings:
-        ui.section("safety", "environment check")
-        for warning in warnings:
-            ui.warn(warning)
-        if not args.dry_run and not args.force:
-            if args.yes:
-                raise AutotuneError(
-                    "Refusing to benchmark while the GPU is busy. Stop the running server/apps, or pass --force."
-                )
-            if not ui.confirm("Continue anyway? The benchmark will use the GPU.", default=False):
-                ui.info("cancelled")
-                return 1
+    if not _preflight(ui, args, launcher_port, warnings):
+        return 1
 
     out_dir = Path(args.out).expanduser().resolve()
     log_dir = out_dir / "logs"
@@ -552,6 +604,7 @@ def _run(args: argparse.Namespace, ui: UI) -> int:
             log_dir=log_dir,
             gpu_index=gpu_index,
             extra=list(args.extra_arg),
+            mmproj=mmproj_enabled,
         )
         report = run_benchmark(model, backend, system, opts, ui, alias=alias, port=bench_port)
         print_results(ui, report)
@@ -562,6 +615,7 @@ def _run(args: argparse.Namespace, ui: UI) -> int:
         port=launcher_port,
         alias=alias,
         flags=backend.flags,
+        mmproj=mmproj_enabled,
     )
     _open_code_section(ui, args, model, report, alias, launcher_port)
     print_summary(ui, report, result)

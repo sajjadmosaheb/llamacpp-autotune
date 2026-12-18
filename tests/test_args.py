@@ -31,6 +31,8 @@ usage: llama-server [options]
 --spec-type TYPE
 --spec-draft-n-max N
 --jinja
+--mmproj FILE
+--mmproj-device DEVICE
 --no-mmproj
 --metrics
 --host HOST
@@ -79,6 +81,8 @@ class ServerFlagsTests(unittest.TestCase):
         self.assertTrue(flags.spec_type)
         self.assertTrue(flags.lazy_mode)
         self.assertTrue(flags.jinja)
+        self.assertTrue(flags.mmproj)
+        self.assertTrue(flags.mmproj_device)
         self.assertTrue(flags.no_mmproj)
         self.assertTrue(flags.metrics)
         self.assertTrue(flags.flash_attn)
@@ -166,6 +170,7 @@ class BuildArgsTests(unittest.TestCase):
             mmproj=True,
         )
         self.assertEqual(args[args.index("--mmproj") + 1], str(projector))
+        self.assertEqual(args[args.index("--mmproj-device") + 1], "none")
         self.assertNotIn("--no-mmproj", args)
 
     def test_extra_args_propagate(self) -> None:
