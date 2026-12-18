@@ -138,6 +138,10 @@ class RunConfig:
                 parts.append("PLE→CPU")
             else:
                 parts.append(f"ot {self.override_tensor}")
+        if self.lazy_mode and self.lazy_mode != "auto":
+            parts.append(f"lazy {self.lazy_mode}")
+        if self.load_mode:
+            parts.append(f"load {self.load_mode}")
         return " · ".join(parts)
 
     def to_dict(self) -> Dict[str, Any]:

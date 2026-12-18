@@ -2,14 +2,66 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from llamacpp_autotune.args import RunConfig, ServerFlags
-from llamacpp_autotune.bench import BenchSample, _best_sample, classify_failure
+from llamacpp_autotune.bench import (
+    PLE_OVERRIDE,
+    BenchContext,
+    BenchOptions,
+    BenchSample,
+    _best_sample,
+    _is_usable,
+    _ple_candidate,
+    _spec_candidates,
+    classify_failure,
+    moe_cache_budget,
+    run_benchmark,
+)
+from llamacpp_autotune.discover import Backend
+from llamacpp_autotune.models import Model
+from llamacpp_autotune.sysinfo import GPUInfo, SystemInfo
 
 
-def sample(ok: bool, tok_s: float | None, kind: str = "") -> BenchSample:
-    return BenchSample(ok=ok, config=RunConfig(), tok_s=tok_s, error_kind=kind)
+class SilentUI:
+    def status(self, *args, **kwargs):
+        pass
+
+    def ok(self, *args, **kwargs):
+        pass
+
+    def info(self, *args, **kwargs):
+        pass
+
+    def warn(self, *args, **kwargs):
+        pass
+
+
+def sample(ok: bool, tok_s: float | None, kind: str = "", free: int | None = None) -> BenchSample:
+    return BenchSample(ok=ok, config=RunConfig(), tok_s=tok_s, error_kind=kind, vram_free_mib=free)
+
+
+def model(mtp: bool = True, moe: bool = True, ple: bool = False) -> Model:
+    return Model(
+        path=None,  # type: ignore[arg-type]
+        shards=[],
+        size_bytes=30 * 1024 ** 3,
+        name="Test",
+        arch="test",
+        quant="Q4_K_M",
+        block_count=41,
+        expert_count=256 if moe else None,
+        expert_used=8 if moe else None,
+        context_length=32768,
+        param_count=1000,
+        has_mtp=mtp,
+        efforts=[],
+        kv_bytes_per_token_f16=None,
+        has_ple=ple,
+    )
 
 
 class ClassifyFailureTests(unittest.TestCase):
@@ -47,6 +99,297 @@ class BestSampleTests(unittest.TestCase):
         flags = ServerFlags()
         self.assertFalse(flags.n_cpu_moe)
         self.assertFalse(flags.spec_type)
+
+
+class MoeCacheBudgetTests(unittest.TestCase):
+    def test_budget_reserves_headroom_and_runtime(self) -> None:
+        # Qwen4-35B-A3B on a 16 GiB card: sanity load left 12541 MiB free.
+        self.assertEqual(moe_cache_budget(12541, 512, 34000.0), 11264)
+
+    def test_budget_rounds_down_and_respects_model_size(self) -> None:
+        self.assertEqual(moe_cache_budget(3000, 512), 1792)
+        self.assertEqual(moe_cache_budget(12541, 512, 5000.0), 4864)
+        self.assertEqual(moe_cache_budget(12541, 4096), 7680)
+
+    def test_budget_rejected_when_too_small_or_unknown(self) -> None:
+        self.assertIsNone(moe_cache_budget(None, 512))
+        self.assertIsNone(moe_cache_budget(1500, 512))
+        self.assertIsNone(moe_cache_budget(1200, 512))
+
+
+class UsableSampleTests(unittest.TestCase):
+    def test_requires_speed_and_headroom(self) -> None:
+        self.assertTrue(_is_usable(sample(True, 60.0, free=800), 512))
+        self.assertFalse(_is_usable(sample(True, 60.0, free=400), 512))
+        self.assertTrue(_is_usable(sample(True, 60.0, free=None), 512))
+
+    def test_requires_success(self) -> None:
+        self.assertFalse(_is_usable(sample(False, 90.0, "oom", free=4000), 512))
+        self.assertFalse(_is_usable(sample(True, None, free=4000), 512))
+
+
+class SpecCandidateTests(unittest.TestCase):
+    MODERN = ServerFlags.parse("--spec-type TYPE --spec-draft-n-max N")
+    LEGACY = ServerFlags.parse("--spec-type TYPE")
+
+    def test_mtp_modern_sweeps_draft_limits(self) -> None:
+        self.assertEqual(
+            _spec_candidates(model(True), self.MODERN, quick=False),
+            [
+                ("none", None),
+                ("draft-mtp", 1),
+                ("draft-mtp", 3),
+                ("ngram-mod", None),
+                ("draft-mtp,ngram-mod", 1),
+            ],
+        )
+
+    def test_mtp_quick_sweep_is_small(self) -> None:
+        self.assertEqual(
+            _spec_candidates(model(True), self.MODERN, quick=True),
+            [("none", None), ("draft-mtp", 1)],
+        )
+
+    def test_legacy_backend_omits_draft_limit(self) -> None:
+        self.assertEqual(
+            _spec_candidates(model(True), self.LEGACY, quick=False),
+            [("none", None), ("draft-mtp", None), ("ngram-mod", None), ("draft-mtp,ngram-mod", None)],
+        )
+
+    def test_non_mtp_and_no_spec_support(self) -> None:
+        self.assertEqual(
+            _spec_candidates(model(False), self.MODERN, quick=False),
+            [("none", None), ("ngram-mod", None)],
+        )
+        self.assertEqual(
+            _spec_candidates(model(False), self.MODERN, quick=True),
+            [("none", None), ("ngram-mod", None)],
+        )
+        self.assertEqual(
+            _spec_candidates(model(True), ServerFlags(), quick=False),
+            [("none", None)],
+        )
+
+
+def test_system() -> SystemInfo:
+    return SystemInfo(
+        os_name="Test",
+        os_version="1",
+        arch="x86_64",
+        cpu="Test CPU",
+        physical_cores=14,
+        logical_cores=20,
+        ram_bytes=64 * 1024 ** 3,
+        gpus=[GPUInfo(0, "Test GPU", 16384, 16000)],
+    )
+
+
+def backend(flags: ServerFlags) -> Backend:
+    return Backend(
+        server=Path("llama-server"),
+        name="test",
+        kind="cuda13",
+        version=(2, 86, 1),
+        flags=flags,
+    )
+
+
+class PleCandidateTests(unittest.TestCase):
+    OVERRIDE = ServerFlags.parse("--override-tensor PATTERN")
+    LAZY = ServerFlags.parse("--override-tensor PATTERN -lzm, --lazy-mode MODE")
+
+    def test_only_models_with_ple_tensors_are_offered(self) -> None:
+        self.assertIsNone(_ple_candidate(model(True, ple=False), self.LAZY))
+        self.assertIsNone(_ple_candidate(model(True, ple=True), ServerFlags()))
+        self.assertEqual(_ple_candidate(model(True, ple=True), self.OVERRIDE), (PLE_OVERRIDE, None))
+        self.assertEqual(
+            _ple_candidate(model(True, ple=True), self.LAZY),
+            ("per_layer_token_embd=CPU", "on"),
+        )
+
+
+class RunBenchmarkSweepTests(unittest.TestCase):
+    MODERN = ServerFlags.parse("--n-cpu-moe N --spec-type TYPE --moe-cache-mib N --spec-draft-n-max N")
+    LEGACY = ServerFlags.parse("--n-cpu-moe N --spec-type TYPE --spec-draft-n-max N")
+    PLE_FLAGS = ServerFlags.parse(
+        "--n-cpu-moe N --spec-type TYPE --spec-draft-n-max N --override-tensor PATTERN -lzm, --lazy-mode MODE"
+    )
+
+    def options(self) -> BenchOptions:
+        return BenchOptions(log_dir=Path(tempfile.mkdtemp(prefix="autotune-bench-")))
+
+    def test_cache_profile_is_sized_by_vram_and_retried_when_tight(self) -> None:
+        labels = []
+
+        def fake_run_once(ctx, cfg, do_bench=True):
+            labels.append(cfg.label)
+            result = BenchSample(ok=True, config=cfg)
+            label = cfg.label or ""
+            if label == "sanity":
+                result.vram_free_mib = 12500
+            elif label.startswith("probe-n"):
+                n = int(label[len("probe-n"):])
+                free = 500 + (n - 14) * 400
+                if free < ctx.opts.headroom_mib + 256:
+                    result.ok = False
+                    result.error_kind = "oom"
+                else:
+                    result.vram_free_mib = free
+            elif cfg.moe_cache_mib is not None:
+                if cfg.spec_type == "none":
+                    result.tok_s = 70.0
+                    result.vram_free_mib = 700
+                elif cfg.spec_type == "draft-mtp" and cfg.spec_draft_n_max == 1:
+                    if cfg.moe_cache_mib > 11008:
+                        result.tok_s = 92.0
+                        result.vram_free_mib = 400  # faster, but below headroom
+                    else:
+                        result.tok_s = 82.0
+                        result.vram_free_mib = 660
+                elif cfg.spec_type == "ngram-mod":
+                    result.tok_s = 85.0
+                    result.vram_free_mib = 900
+                else:
+                    result.tok_s = 60.0
+                    result.vram_free_mib = 800
+            elif cfg.spec_type == "draft-mtp" and cfg.spec_draft_n_max == 1:
+                result.tok_s = 70.0
+                result.vram_free_mib = 1000
+            else:
+                n = cfg.n_cpu_moe or 0
+                result.tok_s = 65.0 - (n - 15)
+                result.vram_free_mib = 900 + (n - 15) * 200
+            ctx.attempts.append(result)
+            return result
+
+        with mock.patch.object(BenchContext, "run_once", new=fake_run_once):
+            report = run_benchmark(
+                model(True),
+                backend(self.MODERN),
+                test_system(),
+                self.options(),
+                SilentUI(),
+                port=8091,
+            )
+
+        self.assertEqual(report.best.n_cpu_moe, 41)
+        self.assertEqual(report.best.moe_cache_mib, 11008)
+        self.assertEqual(report.best.spec_type, "ngram-mod")
+        self.assertIsNone(report.best.spec_draft_n_max)
+        self.assertEqual(report.best_sample.tok_s, 85.0)
+        # The 11264 MiB cache budget was tried first, then reduced by 256 MiB
+        # when the draft head left less than the requested headroom.
+        self.assertIn("cache-11264mib", labels)
+        self.assertIn("spec-draft-mtp-d1", labels)
+        self.assertIn("spec-draft-mtp-d1-room", labels)
+        tight = [s for s in report.attempts if s.config.label == "spec-draft-mtp-d1"][0]
+        self.assertTrue(tight.ok)
+        self.assertEqual(tight.vram_free_mib, 400)
+        retried = [s for s in report.attempts if s.config.label == "spec-draft-mtp-d1-room"][0]
+        self.assertEqual(retried.config.moe_cache_mib, 11008)
+
+    def test_backend_without_cache_flag_never_uses_moe_cache(self) -> None:
+        seen = []
+
+        def fake_run_once(ctx, cfg, do_bench=True):
+            seen.append(cfg)
+            result = BenchSample(ok=True, config=cfg)
+            label = cfg.label or ""
+            if label == "sanity":
+                result.vram_free_mib = 12500
+            elif label.startswith("probe-n"):
+                n = int(label[len("probe-n"):])
+                free = 500 + (n - 14) * 400
+                if free < ctx.opts.headroom_mib + 256:
+                    result.ok = False
+                    result.error_kind = "oom"
+                else:
+                    result.vram_free_mib = free
+            elif cfg.spec_type == "draft-mtp" and cfg.spec_draft_n_max == 1:
+                result.tok_s = 70.0
+                result.vram_free_mib = 1000
+            else:
+                n = cfg.n_cpu_moe or 0
+                result.tok_s = 65.0 - (n - 15)
+                result.vram_free_mib = 900 + (n - 15) * 200
+            ctx.attempts.append(result)
+            return result
+
+        with mock.patch.object(BenchContext, "run_once", new=fake_run_once):
+            report = run_benchmark(
+                model(True),
+                backend(self.LEGACY),
+                test_system(),
+                self.options(),
+                SilentUI(),
+                port=8091,
+            )
+
+        self.assertTrue(all(cfg.moe_cache_mib is None for cfg in seen))
+        self.assertEqual(report.best.n_cpu_moe, 15)
+        self.assertEqual(report.best.spec_type, "draft-mtp")
+        self.assertEqual(report.best.spec_draft_n_max, 1)
+        self.assertEqual(report.best_sample.tok_s, 70.0)
+
+    def _ple_run(self, ple: bool):
+        seen = []
+
+        def fake_run_once(ctx, cfg, do_bench=True):
+            seen.append(cfg)
+            result = BenchSample(ok=True, config=cfg)
+            label = cfg.label or ""
+            if label == "sanity":
+                result.vram_free_mib = 12500
+            elif label.startswith("probe-n"):
+                n = int(label[len("probe-n"):])
+                free = 500 + (n - 14) * 400
+                if free < ctx.opts.headroom_mib + 256:
+                    result.ok = False
+                    result.error_kind = "oom"
+                else:
+                    result.vram_free_mib = free
+            elif cfg.spec_type == "draft-mtp" and cfg.spec_draft_n_max == 1:
+                result.tok_s = 72.0
+                result.vram_free_mib = 1000
+            elif cfg.override_tensor == PLE_OVERRIDE and cfg.lazy_mode == "on":
+                result.tok_s = 80.0 if cfg.spec_type == "none" else 74.0
+                result.vram_free_mib = 1100
+            else:
+                n = cfg.n_cpu_moe or 0
+                result.tok_s = 65.0 - (n - 15)
+                result.vram_free_mib = 900 + (n - 15) * 200
+            ctx.attempts.append(result)
+            return result
+
+        with mock.patch.object(BenchContext, "run_once", new=fake_run_once):
+            report = run_benchmark(
+                model(True, ple=ple),
+                backend(self.PLE_FLAGS),
+                test_system(),
+                self.options(),
+                SilentUI(),
+                port=8091,
+            )
+        return report, seen
+
+    def test_ple_model_offloads_large_embeddings_when_faster(self) -> None:
+        report, seen = self._ple_run(ple=True)
+        labels = [cfg.label for cfg in seen]
+        self.assertIn("ple-cpu", labels)
+        self.assertEqual(report.best.override_tensor, "per_layer_token_embd=CPU")
+        self.assertEqual(report.best.lazy_mode, "on")
+        self.assertEqual(report.best.spec_type, "none")
+        self.assertEqual(report.best_sample.tok_s, 80.0)
+        # PLE is decided before the speculative sweep, which builds on top of it.
+        self.assertLess(labels.index("ple-cpu"), labels.index("spec-draft-mtp-d1"))
+        spec_run = next(cfg for cfg in seen if cfg.label == "spec-draft-mtp-d1")
+        self.assertEqual(spec_run.override_tensor, PLE_OVERRIDE)
+
+    def test_ple_offload_is_skipped_without_ple_tensors(self) -> None:
+        report, seen = self._ple_run(ple=False)
+        self.assertFalse(any(cfg.label == "ple-cpu" for cfg in seen))
+        self.assertIsNone(report.best.override_tensor)
+        self.assertIsNone(report.best.lazy_mode)
 
 
 if __name__ == "__main__":

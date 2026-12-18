@@ -17,6 +17,7 @@ from .models import Model
 from .sysinfo import SystemInfo
 from .util import (
     CREATE_NO_WINDOW,
+    MIB,
     AutotuneError,
     HttpError,
     env_with_libs,
@@ -37,6 +38,16 @@ Include three pytest unit tests for each function."""
 DEFAULT_HEADROOM_MIB = 512
 DEFAULT_MAX_TOKENS = 160
 DEFAULT_LOAD_TIMEOUT = 600
+# CUDA graphs and scratch buffers are allocated on the first requests, after
+# the load-time VRAM measurement. Keep room for them when probing fit.
+RUNTIME_RESERVE_MIB = 256
+# MoE cache profiles add speculative-decoding buffers on top of the runtime
+# reserve. 640 MiB covers a typical MTP head plus graphs on current builds;
+# a profile that still runs tight is retried with a smaller cache.
+MOE_CACHE_RESERVE_MIB = 640
+MIN_MOE_CACHE_MIB = 1024
+MOE_CACHE_STEP_MIB = 256
+PLE_OVERRIDE = "per_layer_token_embd=CPU"
 
 
 class BenchError(Exception):
@@ -158,6 +169,7 @@ class BenchmarkReport:
                 "expert_used": self.model.expert_used,
                 "context_length": self.model.context_length,
                 "has_mtp": self.model.has_mtp,
+                "has_ple": self.model.has_ple,
                 "efforts": self.model.efforts,
             },
             "best": self.best.to_dict(),
@@ -189,6 +201,75 @@ def classify_failure(code: int, tail: str, timed_out: bool = False) -> str:
     if any(phrase in lower for phrase in ("dll load failed", "error while loading shared libraries", "entry point")):
         return "dll"
     return "crash"
+
+
+def moe_cache_budget(
+    sanity_free_mib: Optional[int],
+    headroom_mib: int,
+    model_mib: float = 0.0,
+) -> Optional[int]:
+    """Pick a --moe-cache-mib value that fits next to the runtime reserve.
+
+    ``sanity_free_mib`` is the free VRAM measured after loading the model with
+    every expert on the CPU and no expert cache. That is the budget we can
+    spend on cached experts, minus headroom and the space speculative decoding
+    and CUDA graphs need later.
+    """
+    if not sanity_free_mib:
+        return None
+    budget = int(sanity_free_mib) - int(headroom_mib) - MOE_CACHE_RESERVE_MIB
+    if model_mib:
+        budget = min(budget, int(model_mib))
+    if budget < MIN_MOE_CACHE_MIB:
+        return None
+    return (budget // MOE_CACHE_STEP_MIB) * MOE_CACHE_STEP_MIB
+
+
+def _is_usable(sample: BenchSample, headroom_mib: int) -> bool:
+    if not (sample.ok and sample.tok_s):
+        return False
+    if sample.vram_free_mib is None:
+        return True
+    return sample.vram_free_mib >= headroom_mib
+
+
+def _best_fitting(samples: Sequence[BenchSample], headroom_mib: int) -> Optional[BenchSample]:
+    usable = [s for s in samples if _is_usable(s, headroom_mib)]
+    return max(usable, key=lambda s: s.tok_s or 0.0) if usable else None
+
+
+def _spec_candidates(model: Model, flags: ServerFlags, quick: bool) -> List[Tuple[str, Optional[int]]]:
+    """Speculative-decoding modes worth measuring for this model/backend."""
+    candidates: List[Tuple[str, Optional[int]]] = [("none", None)]
+    if not flags.spec_type:
+        return candidates
+    if model.has_mtp:
+        if quick:
+            candidates.append(("draft-mtp", 1))
+        elif flags.spec_draft_n_max:
+            candidates.append(("draft-mtp", 1))
+            candidates.append(("draft-mtp", 3))
+        else:
+            candidates.append(("draft-mtp", None))
+    if not (quick and model.has_mtp):
+        candidates.append(("ngram-mod", None))
+    if model.has_mtp and not quick:
+        candidates.append(("draft-mtp,ngram-mod", 1 if flags.spec_draft_n_max else None))
+    return candidates
+
+
+def _label_for_spec(spec_type: str, draft_max: Optional[int]) -> str:
+    label = f"spec-{spec_type}"
+    if draft_max is not None and "draft-mtp" in spec_type:
+        label += f"-d{draft_max}"
+    return label
+
+
+def _ple_candidate(model: Model, flags: ServerFlags) -> Optional[Tuple[str, Optional[str]]]:
+    """Return the (override-tensor, lazy-mode) pair for PLE models, if possible."""
+    if not (model.has_ple and flags.override_tensor):
+        return None
+    return PLE_OVERRIDE, ("on" if flags.lazy_mode else None)
 
 
 class ServerSession:
@@ -291,7 +372,10 @@ class ServerSession:
             raise BenchError("http", str(exc)) from None
 
     def bench(self, max_tokens: int) -> Dict[str, Any]:
-        self._request(8)  # warm-up / graph allocation
+        # A full-length warm-up is important for lazy-loaded expert caches and
+        # PLE tables: the first pass pays page-in costs that steady-state use
+        # does not. Measure the second, warm pass.
+        self._request(max_tokens)
         started = time.perf_counter()
         response = self._request(max_tokens)
         elapsed = time.perf_counter() - started
@@ -416,6 +500,12 @@ class BenchContext:
                 sample.prompt_tok_s = result["prompt_tok_s"]
                 sample.completion_tokens = result["completion_tokens"]
                 sample.elapsed_s = result["elapsed_s"]
+                # Graph/scratch allocation happens on the first requests.
+                # Report the post-benchmark free VRAM, which is what a real
+                # server has left after it starts serving.
+                used, free = session.vram()
+                if free is not None:
+                    sample.vram_used_mib, sample.vram_free_mib = used, free
             sample.ok = True
         except BenchError as exc:
             sample.error = str(exc)
@@ -463,7 +553,7 @@ def _probe_fits(ctx: BenchContext, cfg: RunConfig) -> Tuple[bool, BenchSample]:
             "a configuration fits without risking an out-of-memory crash. "
             "Check that `nvidia-smi` works in this terminal and try again."
         )
-    return sample.vram_free_mib >= ctx.opts.headroom_mib, sample
+    return sample.vram_free_mib >= ctx.opts.headroom_mib + RUNTIME_RESERVE_MIB, sample
 
 
 def _bench_configs(ctx: BenchContext, configs: Sequence[RunConfig]) -> List[BenchSample]:
@@ -542,12 +632,12 @@ def run_benchmark(
             extra=list(opts.extra),
             label="sanity",
         )
-    sample = ctx.run_once(sanity, do_bench=False)
-    ctx.report(sample)
-    if not sample.ok:
+    sanity_sample = ctx.run_once(sanity, do_bench=False)
+    ctx.report(sanity_sample)
+    if not sanity_sample.ok:
         raise AutotuneError(
             f"The model could not be loaded even in the safest configuration.\n"
-            f"{sample.error}\nlog: {sample.log_path}"
+            f"{sanity_sample.error}\nlog: {sanity_sample.log_path}"
         )
 
     # ------------------------------------------------------------- fit search
@@ -607,46 +697,119 @@ def run_benchmark(
         configs = [base.replace(n_gpu_layers=str(n), label=f"ngl{n}") for n in candidates]
 
     bench_samples = _bench_configs(ctx, configs)
-    best = _best_sample(bench_samples)
+    best = _best_fitting(bench_samples, opts.headroom_mib)
     if best is None:
         raise AutotuneError("No configuration produced a successful benchmark.")
     best_cfg = best.config
 
-    # --------------------------------------------------------------- spec sweep
-    specs = ["none"]
-    if flags.spec_type:
-        if model.has_mtp:
-            specs.append("draft-mtp")
-        specs.append("ngram-mod")
-        if model.has_mtp:
-            specs.append("draft-mtp,ngram-mod")
-    if opts.quick:
-        specs = ["none"] + (["draft-mtp"] if model.has_mtp else (["ngram-mod"] if flags.spec_type else []))
+    def retry_with_room(cfg: RunConfig, sample: BenchSample) -> Optional[RunConfig]:
+        """Give a configuration that ran out of (or too low on) VRAM more room."""
+        tight = (
+            sample.ok
+            and sample.vram_free_mib is not None
+            and sample.vram_free_mib < opts.headroom_mib
+        )
+        if not (sample.error_kind == "oom" or tight):
+            return None
+        if cfg.moe_cache_mib:
+            lower = cfg.moe_cache_mib - MOE_CACHE_STEP_MIB
+            if lower >= MIN_MOE_CACHE_MIB:
+                return cfg.replace(moe_cache_mib=lower, label=f"{cfg.label or 'run'}-room")
+            return None
+        if model.is_moe and cfg.n_cpu_moe is not None and cfg.n_cpu_moe + 2 <= block_count:
+            return cfg.replace(n_cpu_moe=cfg.n_cpu_moe + 2, label=f"{cfg.label or 'run'}-room")
+        if not model.is_moe:
+            try:
+                layers = max(0, int(cfg.n_gpu_layers) - 2)
+            except ValueError:
+                layers = 0
+            return cfg.replace(n_gpu_layers=str(layers), label=f"{cfg.label or 'run'}-room")
+        return None
 
-    ui.status("comparing speculative decoding modes ...")
-    for spec in specs:
-        if spec == best_cfg.spec_type:
-            continue
-        cfg = best_cfg.replace(spec_type=spec, label=f"spec-{spec}")
-        sample = ctx.run_once(cfg, do_bench=True)
+    def run_with_retries(cfg: RunConfig, do_bench: bool = True) -> BenchSample:
+        sample = ctx.run_once(cfg, do_bench=do_bench)
         ctx.report(sample)
-        if not sample.ok and sample.error_kind == "oom":
-            # MTP/ngram need a little more VRAM; retry with more CPU experts.
-            if model.is_moe and best_cfg.n_cpu_moe is not None and best_cfg.n_cpu_moe + 2 <= block_count:
-                cfg = cfg.replace(n_cpu_moe=best_cfg.n_cpu_moe + 2, label=f"spec-{spec}-room")
-                sample = ctx.run_once(cfg, do_bench=True)
-                ctx.report(sample)
-            elif not model.is_moe:
-                try:
-                    layers = max(0, int(best_cfg.n_gpu_layers) - 2)
-                except ValueError:
-                    layers = 0
-                cfg = cfg.replace(n_gpu_layers=str(layers), label=f"spec-{spec}-room")
-                sample = ctx.run_once(cfg, do_bench=True)
-                ctx.report(sample)
-        if sample.ok and sample.tok_s and (best.tok_s is None or sample.tok_s > best.tok_s):
-            best = sample
-            best_cfg = sample.config
+        for _ in range(2):
+            retry = retry_with_room(cfg, sample)
+            if retry is None:
+                break
+            cfg = retry
+            sample = ctx.run_once(cfg, do_bench=do_bench)
+            ctx.report(sample)
+        return sample
+
+    # -------------------------------------------------- MoE expert cache sweep
+    # When experts do not all fit on the GPU, llama.cpp can keep a GPU-side
+    # cache of CPU-resident experts (--moe-cache-mib). Size that cache from
+    # the free VRAM measured after the all-CPU sanity load, then let the
+    # benchmark decide whether the all-CPU + cache layout beats the static
+    # layer split.
+    if (
+        system.gpus
+        and model.is_moe
+        and flags.moe_cache
+        and best_cfg.n_gpu_layers != "0"
+        and best_cfg.n_cpu_moe is not None
+        and 0 < best_cfg.n_cpu_moe <= block_count
+    ):
+        budget = moe_cache_budget(sanity_sample.vram_free_mib, opts.headroom_mib, model.size_bytes / MIB)
+        if budget:
+            ui.status(f"testing a GPU expert cache (--moe-cache-mib {budget}, sized from measured free VRAM) ...")
+            cfg = best_cfg.replace(
+                n_cpu_moe=block_count,
+                moe_cache_mib=budget,
+                label=f"cache-{budget}mib",
+            )
+            cache_sample = run_with_retries(cfg)
+            if _is_usable(cache_sample, opts.headroom_mib) and (
+                best.tok_s is None or (cache_sample.tok_s or 0.0) > best.tok_s
+            ):
+                best = cache_sample
+                best_cfg = cache_sample.config
+                ui.ok(f"expert cache wins: {best_cfg.describe()}")
+        else:
+            ui.info("not enough free VRAM for a useful expert cache; keeping the static layer split.")
+
+    # ----------------------------------------------------------- PLE offload
+    # Some MoE models (e.g. Qwen4) carry large per-layer token embedding
+    # tables. llama.cpp can keep those tensors on the CPU (-ot ...=CPU) and
+    # load them lazily, which can free VRAM or avoid paging. Try it only when
+    # the GGUF actually contains PLE tensors and the backend has the flags.
+    ple = _ple_candidate(model, flags)
+    if ple is not None and system.gpus and best_cfg.n_gpu_layers != "0":
+        override, lazy_mode = ple
+        if best_cfg.override_tensor != override or best_cfg.lazy_mode != lazy_mode:
+            ui.status("per-layer embeddings detected; testing PLE offload to CPU ...")
+            cfg = best_cfg.replace(
+                override_tensor=override,
+                lazy_mode=lazy_mode,
+                label="ple-cpu",
+            )
+            ple_sample = run_with_retries(cfg)
+            if _is_usable(ple_sample, opts.headroom_mib) and (
+                best.tok_s is None or (ple_sample.tok_s or 0.0) > best.tok_s
+            ):
+                best = ple_sample
+                best_cfg = ple_sample.config
+                ui.ok(f"PLE offload wins: {best_cfg.describe()}")
+
+    # --------------------------------------------------------------- spec sweep
+    specs = _spec_candidates(model, flags, opts.quick)
+    ui.status("comparing speculative decoding modes ...")
+    for spec_type, draft_max in specs:
+        if spec_type == best_cfg.spec_type and draft_max == best_cfg.spec_draft_n_max:
+            continue
+        cfg = best_cfg.replace(
+            spec_type=spec_type,
+            spec_draft_n_max=draft_max,
+            label=_label_for_spec(spec_type, draft_max),
+        )
+        spec_sample = run_with_retries(cfg)
+        if _is_usable(spec_sample, opts.headroom_mib) and (
+            best.tok_s is None or (spec_sample.tok_s or 0.0) > best.tok_s
+        ):
+            best = spec_sample
+            best_cfg = spec_sample.config
 
     # ---------------------------------------------------------- thorough sweep
     if opts.thorough:
@@ -661,7 +824,9 @@ def run_benchmark(
         for cfg in variants:
             sample = ctx.run_once(cfg, do_bench=True)
             ctx.report(sample)
-            if sample.ok and sample.tok_s and (best.tok_s is None or sample.tok_s > best.tok_s):
+            if _is_usable(sample, opts.headroom_mib) and (
+                best.tok_s is None or (sample.tok_s or 0.0) > best.tok_s
+            ):
                 best = sample
                 best_cfg = sample.config
 
@@ -671,7 +836,7 @@ def run_benchmark(
     if not opts.quick:
         finals.append(best_cfg.replace(label="final-2"))
     final_samples = _bench_configs(ctx, finals)
-    usable = [s for s in final_samples if s.ok and s.tok_s]
+    usable = [s for s in final_samples if _is_usable(s, opts.headroom_mib)]
     if usable:
         usable.sort(key=lambda s: s.tok_s or 0.0)
         best_sample = usable[len(usable) // 2]
@@ -697,7 +862,7 @@ def run_benchmark(
 
 
 def print_results(ui: Any, report: BenchmarkReport) -> None:
-    usable = [s for s in report.attempts if s.ok and s.tok_s]
+    usable = [s for s in report.attempts if _is_usable(s, report.headroom_mib)]
     usable.sort(key=lambda s: s.tok_s or 0.0, reverse=True)
     ui.section("results", "benchmark")
     if usable:

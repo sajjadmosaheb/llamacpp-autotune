@@ -53,7 +53,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--bench-port", type=int, default=8091, help="preferred benchmark port (default 8091; 8080 is never used)")
     parser.add_argument("--alias", help="API model alias and OpenCode model id")
     parser.add_argument("--out", default="autotune-out", help="output folder for launchers, configs and logs")
-    parser.add_argument("--headroom-mib", type=int, default=512, help="free VRAM to keep after loading (default 512)")
+    parser.add_argument(
+        "--headroom-mib",
+        type=int,
+        default=512,
+        help="free VRAM to keep after loading and after benchmarking (default 512)",
+    )
     parser.add_argument("--max-tokens", type=int, default=160, help="generation tokens per benchmark run")
     parser.add_argument("--load-timeout", type=float, default=600, help="seconds to wait for model load")
     parser.add_argument("--gpu", type=int, help="GPU index to use (default 0)")
@@ -136,6 +141,8 @@ def _model_line(model: Model) -> str:
         bits.append(f"ctx {_fmt_ctx(model.context_length)}")
     if model.has_mtp:
         bits.append("MTP")
+    if model.has_ple:
+        bits.append("PLE")
     if model.mmproj:
         bits.append("vision")
     return "  ·  ".join(bits)
@@ -354,10 +361,13 @@ def _dry_run_report(
             n_gpu_layers = str(max(0, int(block_count * (gpu.total_mib * 0.85 / model_mib))))
         else:
             n_gpu_layers = "0"
+    flags = backend.flags
+    spec_draft_n_max = 1 if (model.has_mtp and flags and flags.spec_draft_n_max) else None
     best = RunConfig(
         n_cpu_moe=n_cpu_moe,
         n_gpu_layers=n_gpu_layers,
         spec_type="draft-mtp" if model.has_mtp else "none",
+        spec_draft_n_max=spec_draft_n_max,
         kv_type="q8_0",
         flash_attn=True,
         threads=threads,
@@ -535,6 +545,14 @@ def _run(args: argparse.Namespace, ui: UI) -> int:
             features.append("spec-type")
         if flags.lazy_mode:
             features.append("lazy-mode")
+        if flags.moe_cache:
+            features.append("moe-cache")
+        if flags.override_tensor:
+            features.append("tensor-override")
+        if flags.load_mode:
+            features.append("load-mode")
+        if flags.spec_draft_n_max:
+            features.append("draft-n-max")
         if flags.jinja:
             features.append("jinja")
     ui.kv(
@@ -592,6 +610,8 @@ def _run(args: argparse.Namespace, ui: UI) -> int:
 
     if args.dry_run:
         ui.warn("dry run: no server is started; parameters are estimates, not measurements.")
+        if model.is_moe and flags and flags.moe_cache:
+            ui.info("a real run sizes --moe-cache-mib from measured free VRAM and benchmarks it.")
         report = _dry_run_report(model, backend, system, ctx, alias, ui, extra=args.extra_arg)
     else:
         opts = BenchOptions(

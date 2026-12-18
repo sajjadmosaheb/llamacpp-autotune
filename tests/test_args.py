@@ -261,6 +261,8 @@ class BuildArgsTests(unittest.TestCase):
         self.assertEqual(args[args.index("--spec-ngram-mod-n-max") + 1], "64")
         self.assertIn("cache 8192 MiB", cfg.describe())
         self.assertIn("PLE→CPU", cfg.describe())
+        self.assertIn("lazy on", cfg.describe())
+        self.assertIn("load mmap", cfg.describe())
 
     def test_advanced_flags_are_not_emitted_when_unsupported(self) -> None:
         legacy_flags = ServerFlags.parse(HELP)

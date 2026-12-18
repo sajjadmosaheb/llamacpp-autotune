@@ -90,6 +90,8 @@ class Model:
         if self.context_length:
             rows.append(("Trained context", f"{self.context_length:,} tokens"))
         rows.append(("MTP / NextN", "yes" if self.has_mtp else "no"))
+        if self.has_ple:
+            rows.append(("Per-layer embeddings", "yes (large lazy table)"))
         if self.efforts:
             rows.append(("Reasoning efforts", ", ".join(self.efforts)))
         if ctx:
