@@ -5,11 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "llamacpp-autotune"
 version = "0.1.0"
-description = "Find the fastest llama.cpp server settings for your hardware and generate ready-to-run launchers."
+description = "Hardware-aware automatic benchmarking and configuration tuning for llama.cpp and local GGUF inference."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
-authors = [{ name = "llamacpp-autotune contributors" }]
+authors = [{ name = "Sajjad Mosaheb" }]
 keywords = ["llama.cpp", "gguf", "lm-studio", "moe", "cuda", "benchmark", "opencode", "local-llm"]
 classifiers = [
     "Development Status :: 3 - Alpha",

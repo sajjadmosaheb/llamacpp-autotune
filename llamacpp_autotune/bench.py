@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from . import __version__
 from .args import RunConfig, ServerFlags, build_server_args, thread_heuristic
 from .discover import Backend
 from .models import Model
@@ -120,11 +121,15 @@ class BenchmarkReport:
     dry_run: bool = False
     duration_s: float = 0.0
     headroom_mib: int = DEFAULT_HEADROOM_MIB
+    final_validated: bool = True
+    final_runs: int = 0
+    final_median_tok_s: Optional[float] = None
+    final_stdev_tok_s: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "tool": "llamacpp-autotune",
-            "version": "0.1.0",
+            "version": __version__,
             "dry_run": self.dry_run,
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "duration_s": round(self.duration_s, 2),
@@ -132,6 +137,12 @@ class BenchmarkReport:
             "threads": self.threads,
             "threads_batch": self.threads_batch,
             "headroom_mib": self.headroom_mib,
+            "validation": {
+                "passed": self.final_validated,
+                "runs": self.final_runs,
+                "median_tok_s": self.final_median_tok_s,
+                "stdev_tok_s": self.final_stdev_tok_s,
+            },
             "system": {
                 "os": self.system.os_name,
                 "os_version": self.system.os_version,
@@ -566,6 +577,33 @@ def _bench_configs(ctx: BenchContext, configs: Sequence[RunConfig]) -> List[Benc
     return samples
 
 
+def _summarize_final_validation(
+    final_samples: Sequence[BenchSample],
+    fallback: BenchSample,
+    headroom_mib: int,
+) -> Tuple[BenchSample, bool, Optional[float], Optional[float], int]:
+    """Summarize repeated final-validation runs using true median and stdev.
+
+    When at least one validation run passes VRAM headroom checks, returns the
+    usable sample closest to the true median (breaking ties conservatively
+    toward the lower throughput), along with ``(validated=True, median_tok_s,
+    stdev_tok_s, usable_runs)``. When every validation run fails, falls back
+    explicitly to ``fallback`` with ``validated=False``.
+    """
+    usable = [s for s in final_samples if _is_usable(s, headroom_mib)]
+    if not usable:
+        return fallback, False, None, None, 0
+
+    speeds = [s.tok_s for s in usable if s.tok_s is not None]
+    median_tok_s = round(statistics.median(speeds), 2)
+    stdev_tok_s = round(statistics.stdev(speeds), 2) if len(speeds) > 1 else None
+    representative = min(
+        usable,
+        key=lambda s: (abs((s.tok_s or 0.0) - median_tok_s), s.tok_s or 0.0),
+    )
+    return representative, True, median_tok_s, stdev_tok_s, len(speeds)
+
+
 def run_benchmark(
     model: Model,
     backend: Backend,
@@ -832,16 +870,24 @@ def run_benchmark(
 
     # ------------------------------------------------------------ final check
     ui.status("final validation ...")
-    finals = [best_cfg.replace(label="final")]
-    if not opts.quick:
-        finals.append(best_cfg.replace(label="final-2"))
+    validation_runs = 1 if opts.quick else 3
+    finals = [
+        best_cfg.replace(label="final" if i == 1 else f"final-{i}")
+        for i in range(1, validation_runs + 1)
+    ]
     final_samples = _bench_configs(ctx, finals)
-    usable = [s for s in final_samples if _is_usable(s, opts.headroom_mib)]
-    if usable:
-        usable.sort(key=lambda s: s.tok_s or 0.0)
-        best_sample = usable[len(usable) // 2]
-    else:
-        best_sample = best
+    (
+        best_sample,
+        final_validated,
+        final_median_tok_s,
+        final_stdev_tok_s,
+        final_runs,
+    ) = _summarize_final_validation(final_samples, best, opts.headroom_mib)
+    if not final_validated:
+        ui.warn(
+            "final validation failed (OOM or below VRAM headroom); "
+            "falling back to best sweep sample."
+        )
     best_cfg = best_sample.config
 
     duration = time.monotonic() - started
@@ -857,6 +903,10 @@ def run_benchmark(
         attempts=list(attempts),
         duration_s=duration,
         headroom_mib=opts.headroom_mib,
+        final_validated=final_validated,
+        final_runs=final_runs,
+        final_median_tok_s=final_median_tok_s,
+        final_stdev_tok_s=final_stdev_tok_s,
     )
     return report
 
@@ -888,8 +938,19 @@ def print_results(ui: Any, report: BenchmarkReport) -> None:
         ui.info(f"{len(failures)} probe(s) failed (OOM or unsupported flags); see logs for details.")
 
     best = report.best_sample
+    speed_text = f"{best.tok_s:.1f} tok/s"
+    if report.final_validated and report.final_median_tok_s is not None:
+        if report.final_stdev_tok_s is not None:
+            speed_text = (
+                f"{report.final_median_tok_s:.1f} ± {report.final_stdev_tok_s:.1f} tok/s "
+                f"(median of {report.final_runs} validation runs)"
+            )
+        elif report.final_runs == 1:
+            speed_text = f"{report.final_median_tok_s:.1f} tok/s (1 validation run)"
     ui.ok(
-        f"best: {report.best.describe()} → {best.tok_s:.1f} tok/s, "
+        f"best: {report.best.describe()} → {speed_text}, "
         f"{human_bytes(best.vram_used_mib * 1024 * 1024) if best.vram_used_mib else '?'} VRAM used"
     )
+    if not report.final_validated:
+        ui.warn("final validation did not pass; result reflects the best earlier sweep sample.")
     ui.info(f"benchmark time: {report.duration_s:.0f}s")

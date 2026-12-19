@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](pyproject.toml)
 
-**Find the fastest llama.cpp server settings for your hardware — automatically.**
+**Automatically discover high-performing llama.cpp server settings for your hardware through measured, hardware-aware benchmarking.**
 
 `llamacpp-autotune` scans your GGUF models, detects your llama.cpp/LM Studio runtimes, measures real generation speed, and generates a ready-to-run per-model server folder (`.bat` on Windows, `.sh` on Linux/macOS) plus an optional [OpenCode](https://opencode.ai) provider entry.
 
@@ -67,7 +67,7 @@ This tool automates the whole loop: detect → scan → fit → benchmark → pi
 - **Measured MoE expert cache sweep** — when the model is MoE, the GPU has room, and the backend supports `--moe-cache-mib`, sizes a GPU expert cache from the free VRAM measured on the all-CPU sanity load, benchmarks `all experts on CPU + cache` against the static layer split, and retries with a 256 MiB smaller cache if a profile ends up tight.
 - **PLE offload autotuning** — only when the GGUF actually contains per-layer embedding tensors and the backend advertises `--override-tensor` and `--lazy-mode`, tests keeping PLE on the CPU (`-ot per_layer_token_embd=CPU -lzm on`) and keeps it only if it is faster.
 - **Speculative decoding sweep** — tests `none`, `draft-mtp` with draft limits `1` and `3` (when `--spec-draft-n-max` exists), `ngram-mod` (with its tuning flags when advertised), and the combination — only for flags the backend really supports.
-- **Real benchmark** — starts an isolated `llama-server`, sends a full-length warm-up request and then a measured `/v1/chat/completions` request, reads generation speed from server timings, rejects samples below the requested post-benchmark free VRAM, and validates the winner with repeated runs while keeping every log.
+- **Real benchmark** — starts an isolated `llama-server`, sends a full-length warm-up request and then a measured `/v1/chat/completions` request, reads generation speed from server timings, rejects samples below the requested post-benchmark free VRAM, and validates the winner across 3 repeated runs (reporting true median throughput, standard deviation, and explicit validation status) while keeping every log.
 - **Optional thorough mode** — also tests KV cache type, flash attention, and thread counts.
 - **Per-model server folder** — `autotune-out/<alias>/model-server.bat` (CRLF, UTF-8, pauses on exit, refuses to start if port 8080 is already in use) or `model-server.sh` (executable on Linux/macOS), plus `README.txt` and `report.json`.
 - **Image input on by default** — when an `mmproj*.gguf` sits next to the model, the launcher loads it with `--mmproj-device none` (CPU): no extra VRAM and no text-speed penalty. Disable with `--no-mmproj`.
@@ -546,7 +546,7 @@ AUTOTUNE.bat --model qwen4 --ctx 32768 --alias qwen4-35b-a3b ^
 ## Development
 
 ```bash
-# Run the test-suite (93 unit tests, no GPU/server required)
+# Run the test-suite (97 unit tests, no GPU/server required)
 python -m unittest discover -s tests -t . -v
 
 # Byte-compile everything

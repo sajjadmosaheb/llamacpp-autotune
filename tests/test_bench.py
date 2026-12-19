@@ -17,6 +17,7 @@ from llamacpp_autotune.bench import (
     _is_usable,
     _ple_candidate,
     _spec_candidates,
+    _summarize_final_validation,
     classify_failure,
     moe_cache_budget,
     run_benchmark,
@@ -390,6 +391,99 @@ class RunBenchmarkSweepTests(unittest.TestCase):
         self.assertFalse(any(cfg.label == "ple-cpu" for cfg in seen))
         self.assertIsNone(report.best.override_tensor)
         self.assertIsNone(report.best.lazy_mode)
+
+
+class FinalValidationTests(unittest.TestCase):
+    def test_odd_runs_pick_exact_median_and_report_stdev(self) -> None:
+        s1 = sample(True, 21.2, free=1000)
+        s2 = sample(True, 28.7, free=1000)
+        s3 = sample(True, 24.8, free=1000)
+        fallback = sample(True, 25.0, free=1000)
+
+        rep, validated, med, stdev, runs = _summarize_final_validation([s1, s2, s3], fallback, 512)
+
+        self.assertTrue(validated)
+        self.assertIs(rep, s3)
+        self.assertEqual(med, 24.8)
+        self.assertIsNotNone(stdev)
+        self.assertGreater(stdev, 0.0)
+        self.assertEqual(runs, 3)
+
+    def test_even_runs_compute_true_median_and_break_ties_conservatively(self) -> None:
+        low = sample(True, 21.2, free=1000)
+        high = sample(True, 28.7, free=1000)
+        fallback = sample(True, 25.0, free=1000)
+
+        rep, validated, med, stdev, runs = _summarize_final_validation([low, high], fallback, 512)
+
+        self.assertTrue(validated)
+        # True median of [21.2, 28.7] is 24.95; tie breaks toward conservative lower sample.
+        self.assertEqual(med, 24.95)
+        self.assertIs(rep, low)
+        self.assertAlmostEqual(stdev, 5.3, places=1)
+        self.assertEqual(runs, 2)
+
+    def test_all_failed_validation_falls_back_and_marks_unvalidated(self) -> None:
+        oom = sample(False, None, kind="oom", free=0)
+        tight = sample(True, 80.0, free=200)
+        fallback = sample(True, 75.0, free=900)
+
+        rep, validated, med, stdev, runs = _summarize_final_validation([oom, tight], fallback, 512)
+
+        self.assertFalse(validated)
+        self.assertIs(rep, fallback)
+        self.assertIsNone(med)
+        self.assertIsNone(stdev)
+        self.assertEqual(runs, 0)
+
+    def test_standard_mode_runs_three_final_validations_and_serializes_stats(self) -> None:
+        labels = []
+        final_speeds = iter([78.0, 81.0, 79.5])
+
+        def fake_run_once(ctx, cfg, do_bench=True):
+            labels.append(cfg.label)
+            result = BenchSample(ok=True, config=cfg)
+            label = cfg.label or ""
+            if label == "sanity":
+                result.vram_free_mib = 12500
+            elif label.startswith("probe-n"):
+                n = int(label[len("probe-n"):])
+                free = 500 + (n - 14) * 400
+                if free < ctx.opts.headroom_mib + 256:
+                    result.ok = False
+                    result.error_kind = "oom"
+                else:
+                    result.vram_free_mib = free
+            elif label.startswith("final"):
+                result.tok_s = next(final_speeds)
+                result.vram_free_mib = 1100
+            else:
+                result.tok_s = 70.0
+                result.vram_free_mib = 1000
+            ctx.attempts.append(result)
+            return result
+
+        opts = BenchOptions(log_dir=Path(tempfile.mkdtemp(prefix="autotune-val-")))
+        with mock.patch.object(BenchContext, "run_once", new=fake_run_once):
+            report = run_benchmark(
+                model(True),
+                backend(RunBenchmarkSweepTests.LEGACY),
+                test_system(),
+                opts,
+                SilentUI(),
+                port=8091,
+            )
+
+        self.assertEqual([l for l in labels if (l or "").startswith("final")], ["final", "final-2", "final-3"])
+        self.assertTrue(report.final_validated)
+        self.assertEqual(report.final_runs, 3)
+        self.assertEqual(report.final_median_tok_s, 79.5)
+        self.assertAlmostEqual(report.final_stdev_tok_s, 1.5, places=2)
+        payload = report.to_dict()
+        self.assertEqual(
+            payload["validation"],
+            {"passed": True, "runs": 3, "median_tok_s": 79.5, "stdev_tok_s": 1.5},
+        )
 
 
 if __name__ == "__main__":
