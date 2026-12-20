@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
@@ -10,9 +11,11 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .args import ServerFlags
+from .config import saved_model_dirs
+from .runtime import parse_build_version, runtimes_dir
 from .sysinfo import SystemInfo
 from .util import (
     CREATE_NO_WINDOW,
@@ -25,6 +28,74 @@ from .util import (
 )
 
 VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+_LMSTUDIO_DIR_KEYS = {
+    "downloadsfolder",
+    "modelsfolder",
+    "modelsdir",
+    "modelsdirs",
+    "modeldirectory",
+    "modelsdirectory",
+    "localmodelsdir",
+    "localmodelsdirectory",
+}
+
+_MODEL_HINT_NAMES = {
+    "ai",
+    "models",
+    "model",
+    "llm",
+    "llms",
+    "gguf",
+    "lmstudio",
+    "lm-studio",
+    "lm studio",
+    "llama",
+    "llama.cpp",
+    "llamacpp",
+    "weights",
+    "checkpoints",
+    "huggingface",
+    "ml",
+}
+
+_SKIP_SCAN_DIRS = {
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "$recycle.bin",
+    "system volume information",
+    "appdata",
+    "recovery",
+    "perflogs",
+    "msocache",
+    "intel",
+    "amd",
+    "nvidia",
+    "steamlibrary",
+    "node_modules",
+    ".git",
+    "__pycache__",
+    "venv",
+    ".venv",
+    "proc",
+    "sys",
+    "dev",
+    "run",
+    "tmp",
+    "var",
+    "usr",
+    "lib",
+    "lib64",
+    "boot",
+    "etc",
+    "sbin",
+    "bin",
+    "library",
+    "applications",
+    "system",
+}
 
 
 def _version_tuple(text: str) -> Tuple[int, int, int]:
@@ -51,6 +122,7 @@ class Backend:
         base = {
             "cuda13": 130,
             "cuda12": 120,
+            "metal": 120,
             "cuda": 110,
             "vulkan": 70,
             "system": 60,
@@ -60,7 +132,7 @@ class Backend:
             base += 20
         if system.gpus and self.kind == "vulkan":
             base += 10
-        if not system.gpus and self.kind in ("cpu", "system"):
+        if not system.gpus and self.kind in ("cpu", "system", "metal"):
             base += 20
         return (base, self.version, 1 if "avx2" in self.name.lower() else 0)
 
@@ -100,6 +172,7 @@ class Backend:
             "cuda13": "CUDA 13",
             "cuda12": "CUDA 12",
             "cuda": "CUDA",
+            "metal": "Metal",
             "vulkan": "Vulkan",
             "cpu": "CPU",
             "system": "system",
@@ -117,7 +190,7 @@ class Backend:
 def _describe_exit(code: int, text: str) -> str:
     lower = (text or "").lower()
     if IS_WINDOWS and code in (-1073741515, 3221225781):
-        return "missing DLL (0xC0000135) — open LM Studio once so its runtime is complete"
+        return "missing DLL (0xC0000135) — open LM Studio once or use --download-runtime"
     if IS_WINDOWS and code in (-1073741701, -1073741511, 3221225789):
         return "DLL mismatch or missing entry point — try another backend"
     if not IS_WINDOWS and code == 127:
@@ -152,15 +225,30 @@ def _load_manifest(path: Path) -> Optional[Dict]:
 
 def _kind_from_name(name: str) -> str:
     lower = name.lower()
-    if "cuda13" in lower or "cuda-13" in lower:
+    if "cuda13" in lower or "cuda-13" in lower or "cuda_13" in lower:
         return "cuda13"
-    if "cuda12" in lower or "cuda-12" in lower:
+    if "cuda12" in lower or "cuda-12" in lower or "cuda_12" in lower:
         return "cuda12"
     if "cuda" in lower:
         return "cuda"
+    if "metal" in lower or "macos" in lower:
+        return "metal"
     if "vulkan" in lower:
         return "vulkan"
     return "cpu"
+
+
+def _has_shared_libs(directory: Path) -> bool:
+    try:
+        for item in directory.iterdir():
+            if not item.is_file():
+                continue
+            low = item.name.lower()
+            if low.endswith(".dll") or ".so" in low or low.endswith(".dylib"):
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def _backend_from_exe(exe: Path, source: str) -> Backend:
@@ -184,6 +272,8 @@ def _backend_from_exe(exe: Path, source: str) -> Backend:
         fallback = exe.parent / "vendor"
         if fallback.is_dir():
             vendor_dirs.append(fallback)
+    if not vendor_dirs and _has_shared_libs(exe.parent):
+        vendor_dirs.append(exe.parent)
     return Backend(
         server=exe,
         name=name,
@@ -195,11 +285,37 @@ def _backend_from_exe(exe: Path, source: str) -> Backend:
     )
 
 
+def _lmstudio_homes() -> List[Path]:
+    """Return candidate LM Studio home directories, honoring .lmstudio-home-pointer."""
+    home = Path.home()
+    candidates: List[Path] = []
+    pointer = home / ".lmstudio-home-pointer"
+    if pointer.is_file():
+        try:
+            raw = pointer.read_text(encoding="utf-8", errors="replace").strip().strip('"').strip("'")
+            if raw:
+                candidates.append(Path(raw).expanduser())
+        except OSError:
+            pass
+    candidates.append(home / ".lmstudio")
+    candidates.append(home / ".cache" / "lm-studio")
+
+    result: List[Path] = []
+    seen = set()
+    for path in candidates:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        key = str(resolved).lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(resolved)
+    return result
+
+
 def _lmstudio_backends() -> List[Backend]:
-    roots = [
-        Path.home() / ".lmstudio" / "extensions" / "backends",
-        Path.home() / ".cache" / "lm-studio" / "extensions" / "backends",
-    ]
+    roots = [home / "extensions" / "backends" for home in _lmstudio_homes()]
     found: List[Backend] = []
     for root in roots:
         if not root.is_dir():
@@ -215,11 +331,72 @@ def _lmstudio_backends() -> List[Backend]:
     return found
 
 
+def _downloaded_backends(root: Optional[Path] = None) -> List[Backend]:
+    """Discover standalone llama.cpp runtimes downloaded by llamacpp-autotune."""
+    base = root if root is not None else runtimes_dir()
+    if not base.is_dir():
+        return []
+    pattern = "llama-server.exe" if IS_WINDOWS else "llama-server"
+    found: List[Backend] = []
+    try:
+        entries = sorted(base.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        meta_path = entry / "runtime-meta.json"
+        meta: Dict[str, Any] = {}
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except (OSError, ValueError):
+                meta = {}
+        exe: Optional[Path] = None
+        rel_server = meta.get("server")
+        if isinstance(rel_server, str) and rel_server.strip():
+            candidate = entry / rel_server
+            if candidate.is_file():
+                exe = candidate
+        if exe is None:
+            try:
+                matches = [p for p in entry.rglob(pattern) if p.is_file()]
+            except OSError:
+                matches = []
+            if matches:
+                exe = matches[0]
+        if exe is None:
+            continue
+        tag = str(meta.get("tag") or entry.name)
+        name = str(meta.get("name") or entry.name)
+        kind = str(meta.get("kind") or _kind_from_name(name))
+        version = parse_build_version(tag)
+        vendor_dirs = [exe.parent] if _has_shared_libs(exe.parent) else []
+        found.append(
+            Backend(
+                server=exe,
+                name=name,
+                kind=kind,
+                version=version,
+                source="standalone",
+                vendor_dirs=vendor_dirs,
+            )
+        )
+    return found
+
+
 def _standalone_backends() -> List[Backend]:
     candidates: List[Tuple[Path, str]] = []
     env_path = os.environ.get("LLAMA_SERVER")
     if env_path:
         candidates.append((Path(env_path).expanduser(), "LLAMA_SERVER"))
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        exe_name = "llama-server.exe" if IS_WINDOWS else "llama-server"
+        candidates.append((exe_dir / exe_name, "bundled"))
+        candidates.append((exe_dir / "llama.cpp" / exe_name, "bundled"))
     for path in which_all("llama-server"):
         candidates.append((path, "PATH"))
     common: List[Path] = []
@@ -249,14 +426,14 @@ def _standalone_backends() -> List[Backend]:
         if not path.is_file():
             continue
         backend = _backend_from_exe(path, source)
-        if backend.kind == "cpu" and source != "LLAMA_SERVER":
+        if backend.kind == "cpu" and source not in ("LLAMA_SERVER", "bundled"):
             backend.kind = "system"
         found.append(backend)
     return found
 
 
 def find_backends(system: SystemInfo) -> List[Backend]:
-    all_backends = _lmstudio_backends() + _standalone_backends()
+    all_backends = _lmstudio_backends() + _downloaded_backends() + _standalone_backends()
     deduped: Dict[str, Backend] = {}
     for backend in all_backends:
         try:
@@ -281,48 +458,136 @@ def probe_backends(
         backend.probe()
 
 
+def _lmstudio_settings_paths() -> List[Path]:
+    paths: List[Path] = []
+    for home in _lmstudio_homes():
+        paths.append(home / "settings.json")
+        paths.append(home / ".internal" / "app-settings.json")
+    if IS_WINDOWS:
+        for env_key in ("APPDATA", "LOCALAPPDATA"):
+            base = os.environ.get(env_key)
+            if base:
+                paths.append(Path(base) / "LM Studio" / "settings.json")
+    elif IS_MACOS:
+        paths.append(Path.home() / "Library" / "Application Support" / "LM Studio" / "settings.json")
+    else:
+        xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+        paths.append(Path(xdg) / "LM Studio" / "settings.json")
+
+    deduped: List[Path] = []
+    seen = set()
+    for p in paths:
+        key = str(p).lower()
+        if key not in seen:
+            seen.add(key)
+            deduped.append(p)
+    return deduped
+
+
+def _extract_dir_values(obj: Any, depth: int = 0) -> List[Path]:
+    """Recursively collect directory paths stored under known model-folder keys."""
+    if depth > 4:
+        return []
+    found: List[Path] = []
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            low = str(key).lower().replace("_", "").replace("-", "")
+            if low in _LMSTUDIO_DIR_KEYS:
+                if isinstance(value, str) and value.strip():
+                    found.append(Path(value.strip()).expanduser())
+                elif isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, str) and item.strip():
+                            found.append(Path(item.strip()).expanduser())
+            elif isinstance(value, (dict, list)):
+                found.extend(_extract_dir_values(value, depth + 1))
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                found.extend(_extract_dir_values(item, depth + 1))
+    return found
+
+
+def _lmstudio_settings_model_dirs() -> List[Path]:
+    found: List[Path] = []
+    for path in _lmstudio_settings_paths():
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        found.extend(_extract_dir_values(data))
+    return found
+
+
 def _lmstudio_settings() -> Dict:
-    path = Path.home() / ".lmstudio" / "settings.json"
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    """Return the first readable LM Studio settings.json dictionary."""
+    for path in _lmstudio_settings_paths():
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            continue
+    return {}
+
+
+def _common_tool_model_dirs() -> List[Path]:
+    home = Path.home()
+    dirs = [
+        home / "models",
+        home / "Models",
+        home / "gguf",
+        home / "GGUF",
+        home / "AI" / "Models",
+        home / "ai" / "models",
+        home / ".cache" / "llama.cpp",
+        home / "jan" / "models",
+        Path.cwd() / "models",
+    ]
+    if IS_WINDOWS:
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            dirs.append(Path(local) / "nomic.ai" / "GPT4All")
+    elif IS_MACOS:
+        dirs.append(home / "Library" / "Application Support" / "nomic.ai" / "GPT4All")
+    else:
+        xdg_data = os.environ.get("XDG_DATA_HOME") or str(home / ".local" / "share")
+        dirs.append(Path(xdg_data) / "nomic.ai" / "GPT4All")
+    if getattr(sys, "frozen", False):
+        dirs.append(Path(sys.executable).resolve().parent / "models")
+    return dirs
 
 
 def find_model_dirs(extra: Sequence[Path] = ()) -> Tuple[List[Path], List[str]]:
     notes: List[str] = []
     candidates: List[Path] = []
+    extra_paths = [Path(path).expanduser() for path in extra]
+
+    candidates.extend(extra_paths)
 
     env_dirs = os.environ.get("GGUF_DIRS", "")
     for part in env_dirs.split(os.pathsep):
         if part.strip():
             candidates.append(Path(part).expanduser())
 
-    home = Path.home()
-    candidates += [
-        home / ".lmstudio" / "models",
-        home / ".cache" / "lm-studio" / "models",
-        home / "models",
-        home / "gguf",
-        home / "Models",
-        Path.cwd() / "models",
-    ]
+    candidates.extend(saved_model_dirs())
+    candidates.extend(_lmstudio_settings_model_dirs())
 
-    settings = _lmstudio_settings()
-    for key in ("downloadsFolder", "modelsFolder", "modelsDir", "modelsDirs"):
-        value = settings.get(key)
-        if isinstance(value, str) and value.strip():
-            candidates.append(Path(value).expanduser())
-        elif isinstance(value, list):
-            for item in value:
-                if isinstance(item, str) and item.strip():
-                    candidates.append(Path(item).expanduser())
+    for lm_home in _lmstudio_homes():
+        candidates.append(lm_home / "models")
 
-    for path in extra:
-        candidates.append(Path(path).expanduser())
+    candidates.extend(_common_tool_model_dirs())
+
+    extra_keys = set()
+    for p in extra_paths:
+        try:
+            extra_keys.add(str(p.resolve()).lower())
+        except OSError:
+            extra_keys.add(str(p).lower())
 
     result: List[Path] = []
     seen = set()
@@ -337,9 +602,207 @@ def find_model_dirs(extra: Sequence[Path] = ()) -> Tuple[List[Path], List[str]]:
         seen.add(key)
         if resolved.is_dir():
             result.append(resolved)
-        elif candidate in [Path(x) for x in extra]:
+        elif key in extra_keys:
             notes.append(f"model directory does not exist: {candidate}")
     return result, notes
+
+
+def _fixed_drives() -> List[Path]:
+    """Return local fixed drive roots (Windows) or standard user roots (POSIX)."""
+    if IS_WINDOWS:
+        drives: List[Path] = []
+        try:
+            kernel32 = ctypes.windll.kernel32
+            bitmask = kernel32.GetLogicalDrives()
+            for idx in range(26):
+                if not (bitmask & (1 << idx)):
+                    continue
+                letter = chr(ord("A") + idx)
+                root = f"{letter}:\\"
+                # 3 == DRIVE_FIXED; avoid stalling on optical or disconnected network drives.
+                if kernel32.GetDriveTypeW(root) == 3:
+                    path = Path(root)
+                    if path.is_dir():
+                        drives.append(path)
+        except Exception:
+            for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+                path = Path(f"{letter}:\\")
+                if path.is_dir():
+                    drives.append(path)
+        return drives
+
+    roots: List[Path] = [Path.home()]
+    for base in (Path("/mnt"), Path("/media"), Path("/Volumes")):
+        if base.is_dir():
+            try:
+                for child in sorted(base.iterdir()):
+                    if child.is_dir() and not child.name.startswith("."):
+                        roots.append(child)
+            except OSError:
+                pass
+    return roots
+
+
+def _dir_has_gguf(root: Path, max_depth: int = 5) -> bool:
+    """Return True as soon as a single .gguf file is found inside root."""
+    stack: List[Tuple[Path, int]] = [(root, 0)]
+    while stack:
+        current, depth = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith("."):
+                        continue
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            if name.lower().endswith(".gguf"):
+                                return True
+                        elif entry.is_dir(follow_symlinks=False) and depth < max_depth:
+                            if name.lower() not in _SKIP_SCAN_DIRS:
+                                stack.append((Path(entry.path), depth + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return False
+
+
+def _is_model_hint_dir(name: str) -> bool:
+    low = name.lower().strip()
+    if low in _MODEL_HINT_NAMES:
+        return True
+    return any(tok in low for tok in ("gguf", "lmstudio", "lm-studio", "llama", "models"))
+
+
+def quick_scan_model_dirs(
+    roots: Optional[Sequence[Path]] = None,
+    max_depth: int = 3,
+) -> List[Path]:
+    """Fast, shallow scan across local drives for common AI/model folders containing GGUFs."""
+    search_roots = list(roots) if roots is not None else _fixed_drives()
+    found: List[Path] = []
+    seen = set()
+
+    def add_dir(path: Path) -> None:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        key = str(resolved).lower()
+        if key not in seen:
+            seen.add(key)
+            found.append(resolved)
+
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        queue: List[Tuple[Path, int, bool]] = [(root, 0, False)]
+        while queue:
+            current, depth, inside_hint = queue.pop(0)
+            try:
+                entries = list(os.scandir(current))
+            except OSError:
+                continue
+
+            has_direct_gguf = False
+            subdirs: List[Path] = []
+            for entry in entries:
+                name = entry.name
+                if name.startswith("."):
+                    continue
+                low = name.lower()
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        if low.endswith(".gguf"):
+                            has_direct_gguf = True
+                    elif entry.is_dir(follow_symlinks=False):
+                        if low not in _SKIP_SCAN_DIRS:
+                            subdirs.append(Path(entry.path))
+                except OSError:
+                    continue
+
+            if has_direct_gguf and depth > 0:
+                add_dir(current)
+                continue
+
+            if depth >= max_depth:
+                continue
+
+            for sub in subdirs:
+                hint = _is_model_hint_dir(sub.name)
+                if hint:
+                    # Check if this named AI/Models folder holds GGUFs (possibly in nested subdirs).
+                    # If it is a broad container like "AI", prefer a more specific "AI/Models" child if present.
+                    if sub.name.lower() in ("ai", "llm", "llms", "ml", "lmstudio", "lm-studio", "lm studio") and depth + 1 < max_depth:
+                        queue.append((sub, depth + 1, True))
+                    elif _dir_has_gguf(sub, max_depth=5):
+                        add_dir(sub)
+                elif depth == 0 or inside_hint:
+                    # Descend one level from drive root or inside an AI container (e.g. E:\AI\CustomModels).
+                    if inside_hint and _dir_has_gguf(sub, max_depth=4):
+                        add_dir(sub)
+                    elif depth < 2:
+                        queue.append((sub, depth + 1, inside_hint))
+
+    return found
+
+
+def deep_scan_gguf_dirs(
+    roots: Optional[Sequence[Path]] = None,
+    max_depth: int = 6,
+    progress: Optional[Callable[[int, int, str], None]] = None,
+) -> List[Path]:
+    """Broader user-initiated scan across local drives for directories containing .gguf files."""
+    search_roots = list(roots) if roots is not None else _fixed_drives()
+    found: List[Path] = []
+    seen = set()
+    visited = 0
+
+    try:
+        for root in search_roots:
+            if not root.is_dir():
+                continue
+            stack: List[Tuple[Path, int]] = [(root, 0)]
+            while stack:
+                current, depth = stack.pop()
+                visited += 1
+                if progress and (visited == 1 or visited % 50 == 0):
+                    progress(visited, visited, str(current))
+                try:
+                    entries = list(os.scandir(current))
+                except OSError:
+                    continue
+                has_gguf = False
+                subdirs: List[Path] = []
+                for entry in entries:
+                    name = entry.name
+                    if name.startswith("."):
+                        continue
+                    low = name.lower()
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            if low.endswith(".gguf"):
+                                has_gguf = True
+                        elif entry.is_dir(follow_symlinks=False) and depth < max_depth:
+                            if low not in _SKIP_SCAN_DIRS:
+                                subdirs.append(Path(entry.path))
+                    except OSError:
+                        continue
+                if has_gguf:
+                    try:
+                        resolved = current.resolve()
+                    except OSError:
+                        resolved = current
+                    key = str(resolved).lower()
+                    if key not in seen:
+                        seen.add(key)
+                        found.append(resolved)
+                for sub in reversed(subdirs):
+                    stack.append((sub, depth + 1))
+    except KeyboardInterrupt:
+        pass
+    return found
 
 
 def find_cuda_notes(backends: Sequence[Backend], system: SystemInfo) -> List[str]:

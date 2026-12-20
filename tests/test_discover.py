@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
+import json
+import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from llamacpp_autotune.discover import Backend, _probe_and_select
+from llamacpp_autotune import discover as discover_mod
+from llamacpp_autotune.discover import (
+    Backend,
+    _extract_dir_values,
+    _lmstudio_homes,
+    _probe_and_select,
+    deep_scan_gguf_dirs,
+    find_model_dirs,
+    quick_scan_model_dirs,
+)
 from llamacpp_autotune.sysinfo import GPUInfo, SystemInfo
 
 
@@ -85,6 +97,75 @@ class ProbeAndSelectTests(unittest.TestCase):
         self.assertEqual(len(selected), 1)
         self.assertEqual(selected[0].version, (2, 86, 1))
         self.assertFalse(selected[0].works)
+
+
+class ModelDirDiscoveryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="autotune-disc-"))
+
+    def test_extract_nested_lmstudio_settings_keys(self) -> None:
+        data = {
+            "language": "en",
+            "app": {
+                "downloadsFolder": "/mnt/e/AI/Models",
+            },
+            "modelsDirs": ["/mnt/d/GGUF"],
+        }
+        paths = _extract_dir_values(data)
+        self.assertEqual([str(p) for p in paths], ["/mnt/e/AI/Models", "/mnt/d/GGUF"])
+
+    def test_lmstudio_appdata_settings_and_home_pointer_are_discovered(self) -> None:
+        fake_home = self.tmp / "home"
+        fake_home.mkdir()
+        custom_lm_home = self.tmp / "custom_lm"
+        (custom_lm_home / "models").mkdir(parents=True)
+        (fake_home / ".lmstudio-home-pointer").write_text(str(custom_lm_home), encoding="utf-8")
+
+        appdata = self.tmp / "AppData" / "Roaming"
+        lms_cfg = appdata / "LM Studio"
+        lms_cfg.mkdir(parents=True)
+        e_models = self.tmp / "E_Drive" / "AI" / "Models"
+        e_models.mkdir(parents=True)
+        (lms_cfg / "settings.json").write_text(
+            json.dumps({"downloadsFolder": str(e_models)}),
+            encoding="utf-8",
+        )
+
+        with (
+            mock.patch.object(Path, "home", return_value=fake_home),
+            mock.patch.object(discover_mod, "IS_WINDOWS", True),
+            mock.patch.object(discover_mod, "saved_model_dirs", return_value=[]),
+            mock.patch.dict(os.environ, {"APPDATA": str(appdata)}, clear=True),
+        ):
+            homes = _lmstudio_homes()
+            self.assertIn(custom_lm_home.resolve(), homes)
+            dirs, _notes = find_model_dirs()
+            self.assertIn(e_models.resolve(), dirs)
+            self.assertIn((custom_lm_home / "models").resolve(), dirs)
+
+    def test_quick_scan_finds_nested_ai_models_and_skips_system_dirs(self) -> None:
+        drive_e = self.tmp / "drive_e"
+        nested = drive_e / "AI" / "Models" / "Qwen" / "qwen4-35b-a3b"
+        nested.mkdir(parents=True)
+        (nested / "qwen4-35b-a3b-Q4_K_M.gguf").write_bytes(b"GGUF")
+
+        # Should be skipped completely.
+        noise = drive_e / "node_modules" / "Models"
+        noise.mkdir(parents=True)
+        (noise / "ignored.gguf").write_bytes(b"GGUF")
+
+        found = quick_scan_model_dirs(roots=[drive_e])
+        self.assertIn((drive_e / "AI" / "Models").resolve(), found)
+        self.assertNotIn(noise.resolve(), found)
+
+    def test_deep_scan_finds_arbitrary_nested_gguf_dirs(self) -> None:
+        drive_d = self.tmp / "drive_d"
+        custom = drive_d / "Work" / "Experiments" / "Weights2026"
+        custom.mkdir(parents=True)
+        (custom / "custom.gguf").write_bytes(b"GGUF")
+
+        found = deep_scan_gguf_dirs(roots=[drive_d])
+        self.assertEqual(found, [custom.resolve()])
 
 
 if __name__ == "__main__":

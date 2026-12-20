@@ -317,3 +317,21 @@ def file_signature(path: Path) -> Tuple[int, int]:
 
 def now_monotonic() -> float:
     return time.monotonic()
+
+
+def should_pause_on_exit() -> bool:
+    """Return True when a frozen Windows .exe was launched via Explorer double-click."""
+    if not IS_WINDOWS or not getattr(sys, "frozen", False):
+        return False
+    if os.environ.get("AUTOTUNE_NO_PAUSE"):
+        return False
+    if not getattr(sys.stdin, "isatty", lambda: False)():
+        return False
+    try:
+        import ctypes
+
+        pids = (ctypes.c_uint32 * 4)()
+        count = ctypes.windll.kernel32.GetConsoleProcessList(pids, 4)
+        return count <= 1
+    except Exception:
+        return False

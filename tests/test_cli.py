@@ -203,6 +203,150 @@ class ArgumentTests(unittest.TestCase):
         args = parse_args(["--yes"])
         self.assertTrue(args.yes)
 
+    def test_standalone_and_target_args(self) -> None:
+        args = parse_args(["E:\\AI\\Models", "--download-runtime", "--runtime-kind", "cuda"])
+        self.assertEqual(args.target, "E:\\AI\\Models")
+        self.assertTrue(args.download_runtime)
+        self.assertEqual(args.runtime_kind, "cuda")
+
+
+class StandaloneAndFallbackFlowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="autotune-standalone-"))
+
+    def _ready_backend(self) -> Backend:
+        backend = Backend(
+            server=Path("llama-server"),
+            name="standalone-cuda12",
+            kind="cuda12",
+            source="standalone",
+            flags=ServerFlags.parse("--n-cpu-moe N --spec-type TYPE"),
+        )
+        backend.works = True
+        return backend
+
+    def test_quick_scan_fallback_finds_models_when_default_folder_is_empty(self) -> None:
+        empty_dir = self.tmp / "empty"
+        empty_dir.mkdir()
+        e_models = self.tmp / "AI" / "Models"
+        e_models.mkdir(parents=True)
+        write_gguf(e_models / "Qwen4-Q4_K_M.gguf", moe_metadata("Qwen4"), moe_tensors())
+
+        backend = self._ready_backend()
+        discovery = Discovery(backends=[backend], model_dirs=[empty_dir])
+        out_dir = self.tmp / "out"
+        args = parse_args(
+            [
+                "--model",
+                "qwen4",
+                "--ctx",
+                "8192",
+                "--out",
+                str(out_dir),
+                "--dry-run",
+                "--yes",
+                "--no-opencode",
+                "--no-color",
+                "--no-cache",
+            ]
+        )
+        ui = UI(color=False, unicode=False)
+        remembered: list[Path] = []
+        with (
+            mock.patch("llamacpp_autotune.cli.collect_system", return_value=make_system()),
+            mock.patch("llamacpp_autotune.cli.discover", return_value=discovery),
+            mock.patch("llamacpp_autotune.cli.quick_scan_model_dirs", return_value=[e_models]),
+            mock.patch("llamacpp_autotune.cli.remember_model_dir", side_effect=lambda p: remembered.append(p) or True),
+            mock.patch("llamacpp_autotune.cli.port_in_use", return_value=False),
+            mock.patch("llamacpp_autotune.cli.find_processes", return_value=[]),
+            mock.patch("llamacpp_autotune.cli.gpu_compute_apps", return_value=[]),
+        ):
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = _run(args, ui)
+        self.assertEqual(code, 0)
+        self.assertEqual(remembered, [e_models])
+
+    def test_drag_and_drop_gguf_target_works_outside_default_folders(self) -> None:
+        custom_dir = self.tmp / "Elsewhere"
+        custom_dir.mkdir()
+        gguf_path = custom_dir / "Dropped-Q4_K_M.gguf"
+        write_gguf(gguf_path, moe_metadata("Dropped"), moe_tensors())
+
+        backend = self._ready_backend()
+        out_dir = self.tmp / "out"
+        args = parse_args(
+            [
+                str(gguf_path),
+                "--ctx",
+                "8192",
+                "--out",
+                str(out_dir),
+                "--dry-run",
+                "--yes",
+                "--no-opencode",
+                "--no-color",
+                "--no-cache",
+            ]
+        )
+        ui = UI(color=False, unicode=False)
+
+        def fake_discover(_system, extra_model_dirs=(), **_kwargs):
+            return Discovery(backends=[backend], model_dirs=list(extra_model_dirs))
+
+        with (
+            mock.patch("llamacpp_autotune.cli.collect_system", return_value=make_system()),
+            mock.patch("llamacpp_autotune.cli.discover", side_effect=fake_discover),
+            mock.patch("llamacpp_autotune.cli.port_in_use", return_value=False),
+            mock.patch("llamacpp_autotune.cli.find_processes", return_value=[]),
+            mock.patch("llamacpp_autotune.cli.gpu_compute_apps", return_value=[]),
+        ):
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = _run(args, ui)
+        self.assertEqual(code, 0)
+        self.assertTrue((out_dir / "dropped-q4-k-m" / "report.json").is_file())
+
+    def test_interactive_offers_standalone_runtime_download_when_missing(self) -> None:
+        models_dir = self.tmp / "Models"
+        models_dir.mkdir()
+        write_gguf(models_dir / "Tiny-Q4_K_M.gguf", moe_metadata("Tiny"), moe_tensors())
+
+        backend = self._ready_backend()
+        out_dir = self.tmp / "out"
+        args = parse_args(
+            [
+                "--model",
+                "tiny",
+                "--ctx",
+                "8192",
+                "--out",
+                str(out_dir),
+                "--dry-run",
+                "--no-opencode",
+                "--no-color",
+                "--no-cache",
+            ]
+        )
+        ui = UI(color=False, unicode=False)
+        discover_calls = [
+            Discovery(backends=[], model_dirs=[models_dir]),
+            Discovery(backends=[backend], model_dirs=[models_dir]),
+        ]
+        installed = []
+        with (
+            mock.patch("llamacpp_autotune.cli.collect_system", return_value=make_system()),
+            mock.patch("llamacpp_autotune.cli.discover", side_effect=discover_calls),
+            mock.patch("llamacpp_autotune.cli._is_interactive", return_value=True),
+            mock.patch.object(ui, "confirm", return_value=True),
+            mock.patch("llamacpp_autotune.cli._install_standalone_runtime", side_effect=lambda *a, **kw: installed.append(True)),
+            mock.patch("llamacpp_autotune.cli.port_in_use", return_value=False),
+            mock.patch("llamacpp_autotune.cli.find_processes", return_value=[]),
+            mock.patch("llamacpp_autotune.cli.gpu_compute_apps", return_value=[]),
+        ):
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = _run(args, ui)
+        self.assertEqual(code, 0)
+        self.assertEqual(installed, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

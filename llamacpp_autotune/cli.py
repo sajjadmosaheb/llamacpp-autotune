@@ -8,7 +8,7 @@ import re
 import sys
 import traceback
 from pathlib import Path
-from typing import Any, List, Optional, Sequence
+from typing import Any, List, Optional, Sequence, Tuple
 
 from . import __version__
 from .args import RunConfig, thread_heuristic
@@ -19,12 +19,20 @@ from .bench import (
     print_results,
     run_benchmark,
 )
-from .discover import Backend, Discovery, discover
+from .config import remember_model_dir
+from .discover import (
+    Backend,
+    Discovery,
+    deep_scan_gguf_dirs,
+    discover,
+    quick_scan_model_dirs,
+)
 from .launcher import generate_launchers, print_summary
-from .models import Model, scan_models
+from .models import Model, ScanResult, scan_models
 from .opencode import add_model, find_config, load_config, strip_jsonc
+from .runtime import download_runtime
 from .sysinfo import SystemInfo, collect_system
-from .ui import C, UI, init_console
+from .ui import C, UI, init_console, pick_folder_dialog
 from .util import (
     GIB,
     MIB,
@@ -36,6 +44,7 @@ from .util import (
     human_duration,
     human_params,
     port_in_use,
+    should_pause_on_exit,
 )
 
 
@@ -45,9 +54,25 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         description="Find the fastest llama.cpp configuration for your GGUF models.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "target",
+        nargs="?",
+        help="optional GGUF file or models folder (supports drag-and-drop)",
+    )
     parser.add_argument("--model", help="model path, name substring, or 1-based list index")
     parser.add_argument("--models-dir", action="append", default=[], help="extra folder to scan for GGUF files")
     parser.add_argument("--backend", help="llama-server path or backend name substring")
+    parser.add_argument(
+        "--download-runtime",
+        action="store_true",
+        help="download the latest official standalone llama.cpp runtime for this hardware",
+    )
+    parser.add_argument(
+        "--runtime-kind",
+        choices=("auto", "cuda", "vulkan", "cpu"),
+        default="auto",
+        help="preferred runtime flavor when downloading llama.cpp (default auto)",
+    )
     parser.add_argument("--ctx", type=int, help="context length for benchmark and launcher (default: ask, 32768)")
     parser.add_argument("--port", type=int, default=8080, help="port written into the launcher (default 8080)")
     parser.add_argument("--bench-port", type=int, default=8091, help="preferred benchmark port (default 8091; 8080 is never used)")
@@ -151,7 +176,7 @@ def _model_line(model: Model) -> str:
 def _print_models(ui: UI, models: Sequence[Model]) -> None:
     for index, model in enumerate(models, start=1):
         number = ui.paint(f"{index:>2})", C.BOLD, C.CYAN)
-        print(f"  {number} {model.name}  ·  {_model_line(model)}")
+        ui.line(f"  {number} {model.name}  ·  {_model_line(model)}")
 
 
 def _model_menu_items(models: Sequence[Model]) -> List[str]:
@@ -462,42 +487,108 @@ def _open_code_section(
     ui.hint(f"  opencode run --model {ref} \"...\"")
 
 
-def _run(args: argparse.Namespace, ui: UI) -> int:
-    ui.section(1, "System")
-    system = collect_system()
-    ui.kv(system.summary_rows())
-    if args.system:
-        return 0
+def _is_interactive(args: argparse.Namespace) -> bool:
+    if args.yes or args.list or args.check:
+        return False
+    return bool(getattr(sys.stdin, "isatty", lambda: False)())
 
-    ui.section(2, "llama.cpp & models")
-    ui.status("looking for backends, CUDA runtimes and GGUF folders ...")
-    extra_dirs = [Path(value) for value in (args.models_dir or [])]
-    disc = discover(
+
+def _clean_user_path(raw: str) -> Path:
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        text = text[1:-1].strip()
+    return Path(text).expanduser()
+
+
+def _merge_unique_dirs(existing: Sequence[Path], extra: Sequence[Path]) -> List[Path]:
+    result: List[Path] = []
+    seen = set()
+    for p in list(existing) + list(extra):
+        try:
+            resolved = p.resolve()
+        except OSError:
+            resolved = p
+        key = str(resolved).lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(resolved)
+    return result
+
+
+def _install_standalone_runtime(
+    ui: UI,
+    system: SystemInfo,
+    prefer: str = "auto",
+) -> None:
+    ui.status("fetching latest official llama.cpp release from GitHub ...")
+    server_path, plan = download_runtime(
         system,
-        extra_model_dirs=extra_dirs,
-        do_probe=True,
-        progress=ui.progress,
+        prefer=None if prefer == "auto" else prefer,
+        progress=ui.download_progress,
     )
-    _print_backends(ui, disc)
-    if args.check:
-        return 0
-    if not disc.backends:
-        raise AutotuneError(
-            "No llama-server found. Install llama.cpp or LM Studio, or set LLAMA_SERVER=/path/to/llama-server."
-        )
-    working = disc.working_backends
-    if not working:
-        raise AutotuneError(
-            "Found llama-server binaries, but all of them failed to start. "
-            "Open LM Studio once so its runtimes are complete, or pass --backend."
-        )
-    if not disc.model_dirs:
-        raise AutotuneError(
-            "No GGUF model folders found. Use --models-dir PATH or set GGUF_DIRS=dir1;dir2."
-        )
+    ui.ok(f"installed standalone llama.cpp {plan.tag} ({plan.kind}) -> {server_path.parent}")
 
-    ui.status("reading GGUF metadata ...")
-    scan = scan_models(disc.model_dirs, use_cache=not args.no_cache, progress=ui.progress)
+
+def _prompt_single_folder_or_file(ui: UI) -> Tuple[Optional[Path], Optional[Path]]:
+    """Ask user for a folder or .gguf file path (returns (dir_path, file_path))."""
+    ui.hint("Tip: you can also drag and drop a folder or .gguf file into this window and press Enter.")
+    raw = ui.ask("Models folder or .gguf file path (blank to cancel)")
+    if not raw.strip():
+        return None, None
+    path = _clean_user_path(raw)
+    if path.is_file():
+        if path.suffix.lower() != ".gguf":
+            ui.warn(f"Not a .gguf file: {path}")
+            return None, None
+        return path.parent, path
+    if path.is_dir():
+        return path, None
+    ui.warn(f"Path does not exist: {path}")
+    return None, None
+
+
+def _prompt_add_model_dir(ui: UI, allow_deep_scan: bool = True) -> Tuple[List[Path], Optional[Path]]:
+    """Interactively obtain one or more model folders (or a specific .gguf file)."""
+    options = [
+        "Browse for a models folder (opens folder picker)",
+        "Type, paste, or drag-and-drop a folder or .gguf file path",
+    ]
+    if allow_deep_scan:
+        options.append("Search all local drives for .gguf files (slower)")
+    choice = ui.menu("Where are your GGUF models located?", options, default=0)
+    if choice is None:
+        return [], None
+    if choice == 0:
+        folder, supported = pick_folder_dialog("Select folder containing GGUF models")
+        if folder is not None:
+            return [folder], None
+        if not supported:
+            ui.info("graphical folder picker is not available in this terminal; enter a path instead.")
+            folder, file_path = _prompt_single_folder_or_file(ui)
+            return ([folder] if folder else []), file_path
+        ui.info("folder selection cancelled")
+        return [], None
+    if choice == 1:
+        folder, file_path = _prompt_single_folder_or_file(ui)
+        return ([folder] if folder else []), file_path
+
+    # Deep scan across local drives
+    ui.status("scanning local drives for .gguf files (press Ctrl+C to stop early) ...")
+    found = deep_scan_gguf_dirs(progress=ui.progress)
+    if getattr(sys.stdout, "isatty", lambda: False)():
+        print()
+    if not found:
+        ui.warn("No .gguf files found during drive scan.")
+        return [], None
+    ui.ok(f"found {len(found)} folder(s) containing .gguf files")
+    for p in found[:10]:
+        ui.info(str(p))
+    if len(found) > 10:
+        ui.info(f"... and {len(found) - 10} more")
+    return found, None
+
+
+def _report_scan(ui: UI, scan: ScanResult) -> None:
     if scan.models:
         ui.ok(
             f"found {len(scan.models)} model(s)"
@@ -507,25 +598,175 @@ def _run(args: argparse.Namespace, ui: UI) -> int:
         ui.warn(f"skipped {path.name}: {error}")
     if scan.skipped and len(scan.skipped) > 5:
         ui.warn(f"... and {len(scan.skipped) - 5} more skipped file(s)")
+
+
+def _run(args: argparse.Namespace, ui: UI) -> int:
+    ui.section(1, "System")
+    system = collect_system()
+    ui.kv(system.summary_rows())
+    if args.system:
+        return 0
+
+    ui.section(2, "llama.cpp & models")
+    extra_dirs = [_clean_user_path(value) for value in (args.models_dir or [])]
+    direct_model_arg = args.model
+
+    if args.target:
+        target_path = _clean_user_path(args.target)
+        if target_path.is_file():
+            if not direct_model_arg:
+                direct_model_arg = str(target_path)
+            extra_dirs.append(target_path.parent)
+        elif target_path.is_dir():
+            extra_dirs.append(target_path)
+        else:
+            raise AutotuneError(f"path does not exist: {target_path}")
+
+    if direct_model_arg:
+        maybe_file = _clean_user_path(direct_model_arg)
+        if maybe_file.is_file():
+            extra_dirs.append(maybe_file.parent)
+
+    if args.download_runtime:
+        _install_standalone_runtime(ui, system, prefer=args.runtime_kind)
+
+    ui.status("looking for backends, CUDA runtimes and GGUF folders ...")
+    disc = discover(
+        system,
+        extra_model_dirs=extra_dirs,
+        do_probe=True,
+        progress=ui.progress,
+    )
+    _print_backends(ui, disc)
+    if args.check:
+        return 0
+
+    working = disc.working_backends
+    if not working:
+        if _is_interactive(args):
+            if not disc.backends:
+                ui.warn("No llama-server found on this machine (LM Studio / llama.cpp not detected).")
+            else:
+                ui.warn("Found llama-server binaries, but none of them could start.")
+            if ui.confirm(
+                "Download and install the latest official standalone llama.cpp runtime now?",
+                default=True,
+            ):
+                _install_standalone_runtime(ui, system, prefer=args.runtime_kind)
+                disc = discover(
+                    system,
+                    extra_model_dirs=extra_dirs,
+                    do_probe=True,
+                    progress=ui.progress,
+                )
+                _print_backends(ui, disc)
+                working = disc.working_backends
+        if not working:
+            if not disc.backends:
+                raise AutotuneError(
+                    "No llama-server found. Re-run with --download-runtime to install standalone llama.cpp, "
+                    "install LM Studio, or set LLAMA_SERVER=/path/to/llama-server."
+                )
+            raise AutotuneError(
+                "Found llama-server binaries, but all of them failed to start. "
+                "Re-run with --download-runtime to install a standalone llama.cpp build, "
+                "open LM Studio once so its runtimes are complete, or pass --backend."
+            )
+
+    model_dirs = list(disc.model_dirs)
+    scan = ScanResult(dirs=list(model_dirs))
+    if model_dirs:
+        ui.status("reading GGUF metadata ...")
+        scan = scan_models(model_dirs, use_cache=not args.no_cache, progress=ui.progress)
+        _report_scan(ui, scan)
+
+    # Layer 2 fallback: quick depth-limited search across local drives for common AI/Models folders.
     if not scan.models:
-        raise AutotuneError("No readable GGUF models found in: " + ", ".join(str(p) for p in disc.model_dirs))
+        ui.status("no GGUF models in default folders; quick-scanning local drives for AI/model folders ...")
+        quick_dirs = quick_scan_model_dirs()
+        existing_keys = {str(p).lower() for p in model_dirs}
+        new_quick = [p for p in quick_dirs if str(p).lower() not in existing_keys]
+        if new_quick:
+            ui.ok("detected model folder(s): " + ", ".join(str(p) for p in new_quick))
+            model_dirs = _merge_unique_dirs(model_dirs, new_quick)
+            ui.status("reading GGUF metadata ...")
+            scan = scan_models(model_dirs, use_cache=not args.no_cache, progress=ui.progress)
+            _report_scan(ui, scan)
+            if scan.models:
+                for folder in new_quick:
+                    remember_model_dir(folder)
+
+    # Layer 3 fallback: interactive folder picker instead of crashing.
+    interactive = _is_interactive(args)
+    while not scan.models and interactive:
+        if model_dirs:
+            ui.warn("No readable GGUF models found in: " + ", ".join(str(p) for p in model_dirs))
+        else:
+            ui.warn("No GGUF model folders found automatically.")
+        added_dirs, picked_file = _prompt_add_model_dir(ui, allow_deep_scan=True)
+        if not added_dirs:
+            return 0
+        model_dirs = _merge_unique_dirs(model_dirs, added_dirs)
+        ui.status("reading GGUF metadata ...")
+        scan = scan_models(model_dirs, use_cache=not args.no_cache, progress=ui.progress)
+        _report_scan(ui, scan)
+        if scan.models:
+            for folder in added_dirs:
+                if remember_model_dir(folder):
+                    ui.info(f"remembered model folder for next time: {folder}")
+            if picked_file is not None and not direct_model_arg:
+                direct_model_arg = str(picked_file)
+
+    if not scan.models:
+        if model_dirs:
+            raise AutotuneError(
+                "No readable GGUF models found in: "
+                + ", ".join(str(p) for p in model_dirs)
+                + ". Pass --models-dir PATH, set GGUF_DIRS, or drop a folder/.gguf file onto the executable."
+            )
+        raise AutotuneError(
+            "No GGUF model folders found. Pass --models-dir PATH, set GGUF_DIRS=dir1;dir2, "
+            "or drop a folder/.gguf file onto the executable."
+        )
 
     if args.list:
         _print_models(ui, scan.models)
         return 0
 
-    if args.model:
-        model = _select_model(scan.models, args.model)
+    if direct_model_arg:
+        model = _select_model(scan.models, direct_model_arg)
     elif args.yes:
         raise AutotuneError("--yes requires --model (path, name substring or list index)")
     else:
-        choice = ui.menu(
-            "Which model do you want to build a server for?",
-            _model_menu_items(scan.models),
-        )
-        if choice is None:
-            return 0
-        model = scan.models[choice]
+        while True:
+            items = _model_menu_items(scan.models) + ["+ Add another models folder / browse ..."]
+            choice = ui.menu(
+                "Which model do you want to build a server for?",
+                items,
+            )
+            if choice is None:
+                return 0
+            if choice == len(scan.models):
+                added_dirs, picked_file = _prompt_add_model_dir(ui, allow_deep_scan=True)
+                if not added_dirs:
+                    continue
+                model_dirs = _merge_unique_dirs(model_dirs, added_dirs)
+                ui.status("reading GGUF metadata ...")
+                new_scan = scan_models(model_dirs, use_cache=not args.no_cache, progress=ui.progress)
+                _report_scan(ui, new_scan)
+                if new_scan.models:
+                    scan = new_scan
+                    for folder in added_dirs:
+                        if remember_model_dir(folder):
+                            ui.info(f"remembered model folder for next time: {folder}")
+                    if picked_file is not None:
+                        model = _select_model(scan.models, str(picked_file))
+                        break
+                else:
+                    ui.warn("No readable GGUF models found in the selected folder.")
+                continue
+            model = scan.models[choice]
+            break
 
     ui.section(3, "Model")
     ui.kv(model.summary_rows())
@@ -653,16 +894,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     init_console()
     ui = UI(color=not args.no_color)
     ui.banner(__version__)
+    code = 0
     try:
-        return _run(args, ui)
+        code = _run(args, ui)
     except KeyboardInterrupt:
         print()
         ui.warn("interrupted")
-        return 130
+        code = 130
     except AutotuneError as exc:
         print()
         ui.error(str(exc))
-        return 1
+        code = 1
     except Exception as exc:  # pragma: no cover - defensive
         print()
         if args.debug:
@@ -670,7 +912,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ui.error(f"unexpected error: {exc}")
         if not args.debug:
             ui.hint("Re-run with --debug to see the traceback.")
-        return 1
+        code = 1
+    if should_pause_on_exit() and not args.yes:
+        print()
+        if code != 0:
+            ui.hint(f"autotune exited with code {code}.")
+        try:
+            input("  Press Enter to exit...")
+        except (EOFError, KeyboardInterrupt):
+            pass
+    return code
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -13,7 +13,7 @@ No dependencies. Python 3.9+ standard library only, on Windows, Linux and macOS.
 
 ```text
 ╭──────────────────────────────────────────────────────────────────╮
-│  llama.cpp AUTOTUNE  v0.1.0                                      │
+│  llama.cpp AUTOTUNE  v0.2.0                                      │
 │  find the fastest local inference config for your hardware       │
 ╰──────────────────────────────────────────────────────────────────╯
 ```
@@ -59,9 +59,11 @@ This tool automates the whole loop: detect → scan → fit → benchmark → pi
 
 ## Features
 
-- **Double-click UX on Windows, Linux and macOS** — `AUTOTUNE.bat` (Windows) or `AUTOTUNE.sh` (Linux/macOS) checks Python 3.9+, shows your hardware, lists GGUF models numbered one per line, asks which model to build a server for, confirms LM Studio is empty, benchmarks, and asks whether to add the model to OpenCode.
+- **Double-click & standalone executable UX** — run the prebuilt standalone binary (`llamacpp-autotune-windows-x64.exe`, Linux, or macOS — no Python install needed) or `AUTOTUNE.bat` / `AUTOTUNE.sh` from source. Drag and drop a `.gguf` file or models folder directly onto the executable.
+- **Zero-friction standalone runtime** — if neither LM Studio nor `llama.cpp` is installed, offers to download the latest official `llama.cpp` release (plus matching `cudart` runtime DLLs on NVIDIA GPUs) automatically, or pass `--download-runtime`.
+- **Smart layered model discovery** — reads LM Studio configs (`~/.lmstudio/settings.json`, `%APPDATA%\LM Studio\settings.json`, `.lmstudio-home-pointer`), common LLM folders, and remembered user folders; falls back to a fast shallow drive scan (`AI/Models`, `GGUF`, `LLM`, …) and an interactive folder picker instead of exiting.
 - **Hardware detection** — OS, CPU, RAM, NVIDIA GPU name/VRAM/driver, CUDA version.
-- **Backend discovery** — finds `llama-server` from LM Studio runtimes and standalone installs; ranks CUDA 13 → CUDA 12 → generic CUDA → Vulkan → CPU; probes each binary with `--help`; wires up LM Studio's vendor library folders automatically.
+- **Backend discovery** — finds `llama-server` from LM Studio runtimes, autotune-managed standalone downloads, and system installs; ranks CUDA 13 → CUDA 12 → Metal → generic CUDA → Vulkan → CPU; probes each binary with `--help`; wires up vendor library folders automatically.
 - **GGUF scanner** — native metadata reader (does not load tensor data); lists architecture, quantization, layer/expert counts, trained context, MTP/NextN support, per-layer embedding (PLE) tables, chat-template reasoning efforts, and matching `mmproj` projectors; groups split shards; caches results.
 - **VRAM fit search** — binary-searches the smallest fitting `--n-cpu-moe` (MoE) or largest fitting `-ngl` (dense), requiring `--headroom-mib` plus a runtime reserve after loading.
 - **Measured MoE expert cache sweep** — when the model is MoE, the GPU has room, and the backend supports `--moe-cache-mib`, sizes a GPU expert cache from the free VRAM measured on the all-CPU sanity load, benchmarks `all experts on CPU + cache` against the static layer split, and retries with a 256 MiB smaller cache if a profile ends up tight.
@@ -80,10 +82,10 @@ This tool automates the whole loop: detect → scan → fit → benchmark → pi
 
 | | |
 | --- | --- |
-| Python | 3.9 or newer (3.10+ recommended) |
+| Python | 3.9 or newer when running from source (not required for the standalone release binaries) |
 | OS | Windows 10/11, Linux, macOS |
-| Runtime | A `llama-server` binary: open/install [LM Studio](https://lmstudio.ai) once so it downloads a runtime, or install [llama.cpp](https://github.com/ggml-org/llama.cpp) |
-| Models | One or more `.gguf` files (LM Studio's model folders are scanned automatically) |
+| Runtime | Optional: uses [LM Studio](https://lmstudio.ai) or an existing [llama.cpp](https://github.com/ggml-org/llama.cpp) install if present, or downloads the latest official standalone `llama.cpp` release automatically |
+| Models | One or more `.gguf` files (auto-discovered from LM Studio configs, common folders, quick drive scan, or picked interactively) |
 | GPU | Optional but recommended: NVIDIA GPU with a working `nvidia-smi` (used to measure free VRAM) |
 
 The tool is optimized for single-user NVIDIA desktop systems, from 8 GB cards (e.g. RTX 3060 Ti / 4060) up to 16 GB and 24 GB cards (RTX 5060 Ti, 3090, 4090). CPU-only inference works as a fallback, but is much slower. See [Small-VRAM and MoE guidance](#small-vram-and-moe-guidance) for 8 GB tips.
@@ -92,6 +94,11 @@ The tool is optimized for single-user NVIDIA desktop systems, from 8 GB cards (e
 
 ## Quick start (Windows)
 
+**Option A — Standalone `.exe` (no Python or LM Studio required):**
+1. Download `llamacpp-autotune-windows-x64.exe` from [GitHub Releases](https://github.com/sajjadmosaheb/llamacpp-autotune/releases) (or build it locally with `python packaging/build_exe.py`).
+2. **Double-click `llamacpp-autotune-windows-x64.exe`** — or drag and drop a `.gguf` file or models folder directly onto it.
+
+**Option B — From source:**
 1. Download or clone this repository.
 2. **Double-click `AUTOTUNE.bat`** in the repository folder.
 
@@ -339,9 +346,12 @@ python autotune.py --model qwen4 \
 
 | Option | Default | Description |
 | --- | --- | --- |
+| `TARGET` (positional) | none | Optional `.gguf` file or models folder path (also supports Explorer drag-and-drop). |
 | `--model TEXT` | interactive | Model path, name substring, or 1-based list index. Required with `--yes`. |
 | `--models-dir PATH` | auto | Extra folder to scan for GGUF files (repeatable). |
 | `--backend TEXT` | best detected | `llama-server` path or backend name substring. |
+| `--download-runtime` | off | Download and install the latest official standalone `llama.cpp` runtime (plus matching `cudart` DLLs on NVIDIA GPUs). |
+| `--runtime-kind {auto,cuda,vulkan,cpu}` | `auto` | Preferred runtime flavor when downloading standalone `llama.cpp`. |
 | `--ctx N` | ask (32768) | Context length for benchmark and launcher. |
 | `--port N` | `8080` | Port written into the generated launcher (the wizard always uses 8080). |
 | `--bench-port N` | `8091` | Preferred benchmark port. `8080` is always excluded and a busy port is skipped automatically. |
@@ -527,8 +537,8 @@ AUTOTUNE.bat --model qwen4 --ctx 32768 --alias qwen4-35b-a3b ^
 | --- | --- |
 | `Python 3.9 or newer was not found` | Install Python from python.org or run `winget install -e --id Python.Python.3.12` (Windows), or use your package manager (Linux/macOS), then run `AUTOTUNE.bat` / `./AUTOTUNE.sh` again. |
 | `./AUTOTUNE.sh: Permission denied` | Run `chmod +x AUTOTUNE.sh` once, then `./AUTOTUNE.sh`. |
-| `No llama-server found` | Open LM Studio once so it downloads a runtime, install llama.cpp, or set `LLAMA_SERVER=/path/to/llama-server` / pass `--backend`. |
-| Backends listed as `broken` | Open LM Studio once so the vendor runtime completes. Inspect the error in parentheses. Try `--backend cuda12`. |
+| `No llama-server found` | Accept the interactive prompt to auto-download standalone `llama.cpp`, re-run with `--download-runtime`, install LM Studio, or set `LLAMA_SERVER=/path/to/llama-server` / pass `--backend`. |
+| Backends listed as `broken` | Run with `--download-runtime` for a self-contained official build, or open LM Studio once so its vendor runtime completes. Try `--backend cuda12`. |
 | `Port 8080 is already in use` | Stop the other `model-server.bat` / `model-server.sh` window or any server using 8080. Only one model can run at a time. |
 | `This llama-server build does not support --n-cpu-moe` | Use a newer llama.cpp or LM Studio runtime. |
 | `Refusing to benchmark while the GPU is busy` | Stop the running server/GPU apps and retry, or pass `--force` (may OOM or skew results). |
@@ -546,11 +556,15 @@ AUTOTUNE.bat --model qwen4 --ctx 32768 --alias qwen4-35b-a3b ^
 ## Development
 
 ```bash
-# Run the test-suite (97 unit tests, no GPU/server required)
+# Run the test-suite (123 unit tests, no GPU/server required)
 python -m unittest discover -s tests -t . -v
 
 # Byte-compile everything
-python -m compileall -q llamacpp_autotune tests
+python -m compileall -q llamacpp_autotune tests packaging
+
+# Build a standalone single-file executable (requires PyInstaller at build time)
+pip install pyinstaller
+python packaging/build_exe.py
 
 # Smoke-test the full pipeline without starting a server
 python autotune.py --model 1 --dry-run --yes --no-opencode --no-color
@@ -564,17 +578,21 @@ llamacpp-autotune/
 ├── AUTOTUNE.sh           # Linux/macOS entry point
 ├── autotune.py           # direct Python entry point
 ├── pyproject.toml
+├── packaging/
+│   └── build_exe.py      # PyInstaller single-file standalone builder
 ├── llamacpp_autotune/
 │   ├── cli.py            # argparse entry point, interactive flow, preflight, OpenCode prompt
+│   ├── config.py         # persistent remembered model folders (config.json)
+│   ├── runtime.py        # official llama.cpp + cudart standalone auto-downloader
 │   ├── sysinfo.py        # CPU/GPU/RAM/CUDA detection
-│   ├── discover.py       # llama-server backends, vendor libs, model folders
+│   ├── discover.py       # llama-server backends, LM Studio configs, quick/deep model scan
 │   ├── gguf.py           # dependency-free GGUF metadata reader (MTP, PLE detection)
 │   ├── models.py         # model scanning, shard grouping, metadata cache
 │   ├── args.py           # server flags, run configs, command construction
 │   ├── bench.py          # fit search, expert-cache sizing, PLE/spec sweeps, benchmarking
 │   ├── launcher.py       # per-model .bat / .sh, README.txt, report.json
 │   ├── opencode.py       # JSONC parsing and OpenCode V2 config merge
-│   ├── ui.py             # terminal colors, tables, menus, progress
+│   ├── ui.py             # terminal colors, ASCII fallback, folder picker, tables, progress
 │   └── util.py           # shared helpers
 └── tests/
 ```

@@ -245,6 +245,9 @@ def collect_system() -> SystemInfo:
     uname = platform.uname()
     logical = os.cpu_count() or 1
     gpus, cuda_driver = _gpus()
+    py_ver = platform.python_version()
+    if getattr(sys, "frozen", False):
+        py_ver = f"{py_ver} (standalone)"
     return SystemInfo(
         os_name=uname.system or platform.system() or "unknown",
         os_version=uname.release or platform.release() or "",
@@ -256,5 +259,5 @@ def collect_system() -> SystemInfo:
         gpus=gpus,
         cuda_driver=cuda_driver,
         cuda_toolkit=_toolkit_version(),
-        python_version=platform.python_version(),
+        python_version=py_ver,
     )
