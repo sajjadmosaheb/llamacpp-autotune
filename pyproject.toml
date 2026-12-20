@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llamacpp-autotune"
-version = "0.2.0"
+version = "0.2.1"
 description = "Hardware-aware automatic benchmarking and configuration tuning for llama.cpp and local GGUF inference."
 readme = "README.md"
 requires-python = ">=3.9"

@@ -13,7 +13,7 @@ No dependencies. Python 3.9+ standard library only, on Windows, Linux and macOS.
 
 ```text
 ╭──────────────────────────────────────────────────────────────────╮
-│  llama.cpp AUTOTUNE  v0.2.0                                      │
+│  llama.cpp AUTOTUNE  v0.2.1                                      │
 │  find the fastest local inference config for your hardware       │
 ╰──────────────────────────────────────────────────────────────────╯
 ```
@@ -36,6 +36,7 @@ No dependencies. Python 3.9+ standard library only, on Windows, Linux and macOS.
 - [Safety](#safety)
 - [Real-world example](#real-world-example)
 - [Troubleshooting](#troubleshooting)
+- [Code signing policy](#code-signing-policy)
 - [Development](#development)
 - [License](#license)
 
@@ -94,11 +95,11 @@ The tool is optimized for single-user NVIDIA desktop systems, from 8 GB cards (e
 
 ## Quick start (Windows)
 
-**Option A — Standalone `.exe` (no Python or LM Studio required):**
-1. Download `llamacpp-autotune-windows-x64.exe` from [GitHub Releases](https://github.com/sajjadmosaheb/llamacpp-autotune/releases) (or build it locally with `python packaging/build_exe.py`).
-2. **Double-click `llamacpp-autotune-windows-x64.exe`** — or drag and drop a `.gguf` file or models folder directly onto it.
+**Option A — Portable standalone bundle (recommended — no Python or LM Studio required):**
+1. Download `llamacpp-autotune-windows-x64.zip` from [GitHub Releases](https://github.com/sajjadmosaheb/llamacpp-autotune/releases) (or build it locally with `python packaging/build_exe.py --mode onedir --zip`).
+2. Extract the zip and **double-click `llamacpp-autotune.exe`** — or drag and drop a `.gguf` file or models folder directly onto it.
 
-**Option B — From source:**
+**Option B — From source (or via `uvx` / `pipx`):**
 1. Download or clone this repository.
 2. **Double-click `AUTOTUNE.bat`** in the repository folder.
 
@@ -553,18 +554,47 @@ AUTOTUNE.bat --model qwen4 --ctx 32768 --alias qwen4-35b-a3b ^
 
 ---
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+### Team roles
+
+- **Committers & Authors:** [@sajjadmosaheb](https://github.com/sajjadmosaheb)
+- **Reviewers:** [@sajjadmosaheb](https://github.com/sajjadmosaheb)
+- **Approvers:** [@sajjadmosaheb](https://github.com/sajjadmosaheb)
+
+All release artifacts are built automatically from tagged commits by GitHub Actions (`.github/workflows/release.yml`) with MFA enforced on maintainer accounts. See [SECURITY.md](SECURITY.md) for the full security policy.
+
+### Privacy policy
+
+`llamacpp-autotune` runs locally and **never** collects telemetry, analytics, or private user data. Network requests only occur if you explicitly choose to download the official `llama.cpp` runtime from GitHub Releases (`--download-runtime` or interactive confirmation).
+
+### Verifying downloads
+
+Every GitHub Release ships with `SHA256SUMS.txt` and SLSA / Sigstore build provenance attestations. Verify any downloaded file with:
+
+```bash
+gh attestation verify llamacpp-autotune-windows-x64.zip -R sajjadmosaheb/llamacpp-autotune
+```
+
+---
+
 ## Development
 
 ```bash
-# Run the test-suite (123 unit tests, no GPU/server required)
+# Run the test-suite (128 unit tests, no GPU/server required)
 python -m unittest discover -s tests -t . -v
 
 # Byte-compile everything
 python -m compileall -q llamacpp_autotune tests packaging
 
-# Build a standalone single-file executable (requires PyInstaller at build time)
+# Build a portable Windows zip bundle (requires PyInstaller at build time)
 pip install pyinstaller
-python packaging/build_exe.py
+python packaging/build_exe.py --mode onedir --zip
+
+# Generate winget manifests for a GitHub Release
+python packaging/generate_winget.py --version 0.2.1 --sha256 <SHA256>
 
 # Smoke-test the full pipeline without starting a server
 python autotune.py --model 1 --dry-run --yes --no-opencode --no-color
@@ -577,9 +607,11 @@ llamacpp-autotune/
 ├── AUTOTUNE.bat          # Windows double-click entry point
 ├── AUTOTUNE.sh           # Linux/macOS entry point
 ├── autotune.py           # direct Python entry point
+├── SECURITY.md           # security, privacy, and code signing policy
 ├── pyproject.toml
 ├── packaging/
-│   └── build_exe.py      # PyInstaller single-file standalone builder
+│   ├── build_exe.py      # PyInstaller standalone / portable zip builder (with Windows VERSIONINFO)
+│   └── generate_winget.py # winget manifest generator
 ├── llamacpp_autotune/
 │   ├── cli.py            # argparse entry point, interactive flow, preflight, OpenCode prompt
 │   ├── config.py         # persistent remembered model folders (config.json)

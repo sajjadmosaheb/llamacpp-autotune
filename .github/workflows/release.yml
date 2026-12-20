@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -19,13 +19,16 @@ jobs:
         include:
           - os: windows-latest
             artifact: llamacpp-autotune-windows-x64
-            ext: .exe
+            build_flags: "--mode onedir --zip"
+            file: dist/llamacpp-autotune-windows-x64.zip
           - os: ubuntu-24.04
             artifact: llamacpp-autotune-linux-x64
-            ext: ""
+            build_flags: "--mode onefile"
+            file: dist/llamacpp-autotune-linux-x64
           - os: macos-latest
             artifact: llamacpp-autotune-macos-arm64
-            ext: ""
+            build_flags: "--mode onefile"
+            file: dist/llamacpp-autotune-macos-arm64
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -35,13 +38,36 @@ jobs:
         run: python -m unittest discover -s tests -t . -v
       - name: Install PyInstaller
         run: python -m pip install --upgrade pip pyinstaller
-      - name: Build standalone binary
-        run: python packaging/build_exe.py --name "${{ matrix.artifact }}"
+      - name: Build standalone package
+        run: python packaging/build_exe.py --name "${{ matrix.artifact }}" ${{ matrix.build_flags }}
       - name: Upload build artifact
+        id: upload-build
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}${{ matrix.ext }}
+          path: ${{ matrix.file }}
+          if-no-files-found: error
+
+      # Optional SignPath Foundation Authenticode signing for official Windows releases.
+      # Automatically activates once SIGNPATH_ORGANIZATION_ID (repo variable) and
+      # SIGNPATH_API_TOKEN (repo secret) are configured after SignPath Foundation approval.
+      - name: Sign Windows package with SignPath
+        if: matrix.os == 'windows-latest' && startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'llamacpp-autotune' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-build.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist/signed
+      - name: Upload signed Windows artifact
+        if: matrix.os == 'windows-latest' && startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}-signed
+          path: dist/signed/*
           if-no-files-found: error
 
   publish:
@@ -49,15 +75,33 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
-          path: release-files
-          merge-multiple: true
+          path: raw-artifacts
+      - name: Assemble release files (prefer signed Windows bundle when available)
+        run: |
+          mkdir -p release-files
+          if [ -d "raw-artifacts/llamacpp-autotune-windows-x64-signed" ]; then
+            cp raw-artifacts/llamacpp-autotune-windows-x64-signed/* release-files/
+          else
+            cp raw-artifacts/llamacpp-autotune-windows-x64/* release-files/
+          fi
+          cp raw-artifacts/llamacpp-autotune-linux-x64/* release-files/
+          cp raw-artifacts/llamacpp-autotune-macos-arm64/* release-files/
+          ls -la release-files
       - name: Generate SHA256SUMS.txt
         working-directory: release-files
         run: sha256sum * > SHA256SUMS.txt
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-files/*
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
