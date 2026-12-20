@@ -112,7 +112,7 @@ class ModelDirDiscoveryTests(unittest.TestCase):
             "modelsDirs": ["/mnt/d/GGUF"],
         }
         paths = _extract_dir_values(data)
-        self.assertEqual([str(p) for p in paths], ["/mnt/e/AI/Models", "/mnt/d/GGUF"])
+        self.assertEqual(paths, [Path("/mnt/e/AI/Models"), Path("/mnt/d/GGUF")])
 
     def test_lmstudio_appdata_settings_and_home_pointer_are_discovered(self) -> None:
         fake_home = self.tmp / "home"
