@@ -23,7 +23,7 @@ jobs:
           - os: ubuntu-24.04
             artifact: llamacpp-autotune-linux-x64
             ext: ""
-          - os: macos-14
+          - os: macos-latest
             artifact: llamacpp-autotune-macos-arm64
             ext: ""
     steps:
