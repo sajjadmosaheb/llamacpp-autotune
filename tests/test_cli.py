@@ -204,11 +204,12 @@ class ArgumentTests(unittest.TestCase):
         self.assertTrue(args.yes)
 
     def test_standalone_and_target_args(self) -> None:
-        args = parse_args(["E:\\AI\\Models", "--download-runtime", "--runtime-source", "unsloth", "--runtime-kind", "cuda"])
+        args = parse_args(["E:\\AI\\Models", "--download-runtime", "--runtime-source", "unsloth", "--runtime-kind", "cuda", "--serve"])
         self.assertEqual(args.target, "E:\\AI\\Models")
         self.assertTrue(args.download_runtime)
         self.assertEqual(args.runtime_source, "unsloth")
         self.assertEqual(args.runtime_kind, "cuda")
+        self.assertTrue(args.serve)
 
 
 class StandaloneAndFallbackFlowTests(unittest.TestCase):

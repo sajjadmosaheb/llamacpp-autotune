@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import subprocess
 import sys
 import traceback
 from pathlib import Path
@@ -27,7 +28,7 @@ from .discover import (
     discover,
     quick_scan_model_dirs,
 )
-from .launcher import generate_launchers, print_summary
+from .launcher import LauncherResult, generate_launchers, print_summary
 from .models import Model, ScanResult, scan_models
 from .opencode import add_model, find_config, load_config, strip_jsonc
 from .runtime import download_runtime
@@ -35,6 +36,7 @@ from .sysinfo import SystemInfo, collect_system
 from .ui import C, UI, init_console, pick_folder_dialog
 from .util import (
     GIB,
+    IS_WINDOWS,
     MIB,
     AutotuneError,
     find_free_port,
@@ -103,6 +105,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="extra llama-server token added to every benchmark and launcher (repeatable; use --extra-arg=--flag for options)",
     )
     parser.add_argument("--dry-run", action="store_true", help="do not start a server; generate an estimated config")
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="start the generated server (with automatic warm-up) immediately after tuning",
+    )
     parser.add_argument("--force", action="store_true", help="benchmark even if the GPU looks busy")
     parser.add_argument("--yes", action="store_true", help="non-interactive; requires --model")
     parser.add_argument("--add-opencode", action="store_true", help="add the model to OpenCode config without asking")
@@ -609,6 +616,28 @@ def _report_scan(ui: UI, scan: ScanResult) -> None:
         ui.warn(f"... and {len(scan.skipped) - 5} more skipped file(s)")
 
 
+def _launch_generated_server(ui: UI, result: LauncherResult) -> int:
+    if not result.paths:
+        return 0
+    launcher_path = result.paths[0]
+    env = dict(os.environ)
+    env["AUTOTUNE_NO_PAUSE"] = "1"
+    if IS_WINDOWS and launcher_path.suffix.lower() == ".bat":
+        cmd = ["cmd.exe", "/c", str(launcher_path)]
+    elif launcher_path.suffix.lower() == ".sh":
+        cmd = ["bash", str(launcher_path)]
+    else:
+        cmd = [str(launcher_path)]
+    ui.status(f"starting {launcher_path.name} (wait for [READY] before opening OpenCode) ...")
+    try:
+        proc = subprocess.run(cmd, env=env)
+        return int(proc.returncode)
+    except KeyboardInterrupt:
+        return 130
+    except OSError as exc:
+        raise AutotuneError(f"failed to start generated launcher {launcher_path}: {exc}") from None
+
+
 def _run(args: argparse.Namespace, ui: UI) -> int:
     ui.section(1, "System")
     system = collect_system()
@@ -931,9 +960,21 @@ def _run(args: argparse.Namespace, ui: UI) -> int:
     if report.dry_run:
         ui.hint("")
         ui.hint("This was a dry run. Run again without --dry-run (with the GPU idle) to measure real speeds.")
-    else:
-        ui.hint("")
-        ui.hint("Tip: keep the launcher window open while OpenCode is using the model; Ctrl+C stops the server.")
+        return 0
+
+    ui.hint("")
+    ui.hint("Tip: keep the launcher window open while OpenCode is using the model; Ctrl+C stops the server.")
+    if args.serve:
+        if port_in_use(launcher_port):
+            raise AutotuneError(
+                f"Cannot start server because port {launcher_port} is already in use. "
+                "Stop the other server first."
+            )
+        return _launch_generated_server(ui, result)
+    if interactive and not port_in_use(launcher_port):
+        print()
+        if ui.confirm("Start this tuned server now (with automatic warm-up) in this window?", default=True):
+            return _launch_generated_server(ui, result)
     return 0
 
 

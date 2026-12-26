@@ -13,7 +13,7 @@ No dependencies. Python 3.9+ standard library only, on Windows, Linux and macOS.
 
 ```text
 ╭──────────────────────────────────────────────────────────────────╮
-│  llama.cpp AUTOTUNE  v0.3.0                                      │
+│  llama.cpp AUTOTUNE  v0.3.1                                      │
 │  find the fastest local inference config for your hardware       │
 ╰──────────────────────────────────────────────────────────────────╯
 ```
@@ -72,7 +72,7 @@ This tool automates the whole loop: detect → scan → fit → benchmark → pi
 - **Speculative decoding sweep** — tests `none`, `draft-mtp` with draft limits `1`, `2`, and `3` (when `--spec-draft-n-max` exists), `ngram-mod`, and the combination — only for flags the backend really supports.
 - **Real benchmark** — starts an isolated `llama-server`, sends a full-length warm-up request and then a measured `/v1/chat/completions` request, reads both generation (`tok/s`) and prompt-processing (`pp tok/s`) speeds from server timings, rejects samples below the requested post-benchmark free VRAM, and validates the winner across 3 repeated runs (reporting true median throughput, standard deviation, and explicit validation status) while keeping every log.
 - **Optional thorough mode** — also tests KV cache type (`f16`), flash attention off, lower/higher thread counts, micro-batch size (`-ub 1024`), MTP probability cutoff (`--spec-draft-p-min 0.7`), and `--fit on --fit-target 2048` on 12+ GiB GPUs.
-- **Per-model server folder** — `autotune-out/<alias>/model-server.bat` (CRLF, UTF-8, pauses on exit, refuses to start if port 8080 is already in use) or `model-server.sh` (executable on Linux/macOS), plus `README.txt` and `report.json`.
+- **Per-model server folder with automatic warm-up** — `autotune-out/<alias>/model-server.bat` (+ `warmup.ps1` on Windows) or `model-server.sh` (executable on Linux/macOS), plus `README.txt` and `report.json`. On startup the launcher waits for `/health`, sends a real warm-up request (warming CUDA graphs, MoE cache, and lazy pages), enables `--cache-ram` / `--ctx-checkpoints` when supported and RAM allows, and prints a `[READY]` banner before you connect OpenCode. Set `AUTOTUNE_NO_WARMUP=1` to skip warm-up.
 - **Image input on by default** — when an `mmproj*.gguf` sits next to the model, keeps the projector on CPU using `--no-mmproj-offload` (upstream/Unsloth) or `--mmproj-device none` (LM Studio): no extra VRAM and no text-speed penalty. Disable with `--no-mmproj`.
 - **OpenCode integration** — adds or updates a V2 `providers.local` entry, model limits, tool support, and reasoning variants derived from the model's chat template; JSONC-aware with automatic backups.
 - **Safety first** — never uses port 8080 for benchmarks, never kills processes, explains what to unload before testing, detects busy GPUs/servers, and supports a fully offline `--dry-run`.
@@ -367,6 +367,7 @@ python autotune.py --model qwen4 \
 | `--thorough` | off | Also test KV f16, flash attention off, thread counts (low & high), `-ub 1024`, `--spec-draft-p-min 0.7`, and `--fit-target 2048` (12+ GiB GPUs). |
 | `--extra-arg ARG` | none | Extra server token for every benchmark and launcher (repeatable). |
 | `--dry-run` | off | Do not start a server; generate an estimated launcher. |
+| `--serve` | off | Start the generated server (with automatic startup warm-up) immediately after tuning. |
 | `--force` | off | Benchmark even when the GPU looks busy. |
 | `--yes` | off | Non-interactive; requires `--model`. |
 | `--add-opencode` | off | Add/update the model in OpenCode without asking. |
@@ -584,7 +585,7 @@ gh attestation verify llamacpp-autotune-windows-x64.zip -R sajjadmosaheb/llamacp
 ## Development
 
 ```bash
-# Run the test-suite (135 unit tests, no GPU/server required)
+# Run the test-suite (136 unit tests, no GPU/server required)
 python -m unittest discover -s tests -t . -v
 
 # Byte-compile everything
@@ -595,7 +596,7 @@ pip install pyinstaller
 python packaging/build_exe.py --mode onedir --zip
 
 # Generate winget manifests for a GitHub Release
-python packaging/generate_winget.py --version 0.3.0 --sha256 <SHA256>
+python packaging/generate_winget.py --version 0.3.1 --sha256 <SHA256>
 
 # Smoke-test the full pipeline without starting a server
 python autotune.py --model 1 --dry-run --yes --no-opencode --no-color

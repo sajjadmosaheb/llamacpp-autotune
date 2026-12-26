@@ -127,10 +127,21 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(path.name, "model-server.bat")
         self.assertEqual(path.parent, self.out / "qwen4-35b-a3b")
         self.assertEqual(result.folder, self.out / "qwen4-35b-a3b")
+        self.assertIsNotNone(result.warmup_path)
+        self.assertTrue(result.warmup_path.is_file())
+        self.assertEqual(result.warmup_path.name, "warmup.ps1")
+        warmup = result.warmup_path.read_text(encoding="utf-8")
+        self.assertIn("/health", warmup)
+        self.assertIn("/v1/chat/completions", warmup)
+        self.assertIn("[READY]", warmup)
+        self.assertIn("cache_prompt = $true", warmup)
         raw = path.read_bytes()
         self.assertTrue(raw.startswith(b"@echo off\r\n"))
         content = raw.decode("utf-8")
         self.assertIn("http://127.0.0.1:8080/v1", content)
+        self.assertIn("wait for [READY]", content)
+        self.assertIn("warmup.ps1", content)
+        self.assertIn("AUTOTUNE_NO_WARMUP", content)
         self.assertIn("--n-cpu-moe 17", content)
         self.assertIn("--alias qwen4-35b-a3b", content)
         self.assertIn("My Models", content)
@@ -144,6 +155,8 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(payload["launcher"]["alias"], "qwen4-35b-a3b")
         self.assertEqual(payload["launcher"]["folder"], str(self.out / "qwen4-35b-a3b"))
         self.assertEqual(payload["launcher"]["mmproj"], False)
+        self.assertEqual(payload["launcher"]["warmup"], True)
+        self.assertEqual(payload["launcher"]["warmup_script"], str(result.warmup_path))
         self.assertEqual(payload["best"]["n_cpu_moe"], 17)
         self.assertEqual(payload["best_sample"]["tok_s"], 61.6)
         self.assertIsNotNone(result.readme_path)
@@ -152,6 +165,25 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("Only one model can run at a time", readme)
         self.assertIn("model-server.bat", readme)
         self.assertIn("http://127.0.0.1:8080/v1", readme)
+        self.assertIn("[READY]", readme)
+
+    def test_launcher_enables_prompt_cache_defaults_when_supported(self) -> None:
+        self.report.backend.flags = ServerFlags.parse(
+            HELP + "\n-cram, --cache-ram N|auto\n--ctx-checkpoints N\n"
+        )
+        result = generate_launchers(
+            self.report,
+            out_dir=self.out,
+            port=8080,
+            alias="qwen4-35b-a3b",
+            target_os="windows",
+        )
+        content = result.paths[0].read_text(encoding="utf-8")
+        self.assertIn("--cache-ram auto", content)
+        self.assertIn("--ctx-checkpoints 12", content)
+        payload = json.loads(result.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["launcher"]["cache_ram"], "auto")
+        self.assertEqual(payload["launcher"]["ctx_checkpoints"], 12)
 
     def test_windows_launcher_enables_mmproj_by_default(self) -> None:
         projector = self.tmp / "mmproj-Tiny-f16.gguf"
@@ -204,6 +236,11 @@ class LauncherTests(unittest.TestCase):
         content = path.read_text(encoding="utf-8")
         self.assertTrue(content.startswith("#!/usr/bin/env bash\n"))
         self.assertIn("exec ", content)
+        self.assertIn('PARENT_PID="$$"', content)
+        self.assertIn("/health", content)
+        self.assertIn("/v1/chat/completions", content)
+        self.assertIn("[READY]", content)
+        self.assertIn("AUTOTUNE_NO_WARMUP", content)
         self.assertIn("--n-cpu-moe 17", content)
         self.assertIn("My Models", content)
         self.assertIn("http://127.0.0.1:8080/v1", content)

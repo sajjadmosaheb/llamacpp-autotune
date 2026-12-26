@@ -16,7 +16,8 @@ from .util import IS_WINDOWS
 
 _LONG_RE = re.compile(r"(?<![\w-])(--[a-zA-Z0-9][a-zA-Z0-9-]*)")
 _SHORT_RE = re.compile(r"(?<![\w-])(-[a-zA-Z]{1,4})(?=[\s,\[])")
-_MOE_CACHE_AUTO_RE = re.compile(r"--moe-cache-mib\b.{0,120}\bauto\b", re.IGNORECASE | re.DOTALL)
+_MOE_CACHE_AUTO_RE = re.compile(r"--moe-cache-mib\b[^\n]{0,80}\bauto\b", re.IGNORECASE)
+_CACHE_RAM_AUTO_RE = re.compile(r"(?:--cache-ram|-cram)\b[^\n]{0,80}\bauto\b", re.IGNORECASE)
 
 
 @dataclass
@@ -148,6 +149,10 @@ class ServerFlags:
     @property
     def cache_ram(self) -> bool:
         return self.has("--cache-ram", "-cram")
+
+    @property
+    def cache_ram_auto(self) -> bool:
+        return self.cache_ram and bool(_CACHE_RAM_AUTO_RE.search(self.raw))
 
     @property
     def ctx_checkpoints(self) -> bool:

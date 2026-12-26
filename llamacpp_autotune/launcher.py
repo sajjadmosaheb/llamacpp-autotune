@@ -1,4 +1,4 @@
-"""Generate ready-to-run .bat / .sh launchers and a JSON report."""
+"""Generate ready-to-run .bat / .sh launchers (with startup warm-up) and a JSON report."""
 
 from __future__ import annotations
 
@@ -9,9 +9,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from .args import ServerFlags, build_server_args, command_line
+from .args import RunConfig, ServerFlags, build_server_args, command_line
 from .bench import BenchmarkReport
+from .sysinfo import SystemInfo
 from .util import AutotuneError, IS_MACOS, IS_WINDOWS, slugify, write_json
+
+WARMUP_PROMPT = "Write a short Python function add(a, b) that returns their sum."
+WARMUP_MAX_TOKENS = 64
+WARMUP_TIMEOUT_S = 600
 
 
 @dataclass
@@ -19,22 +24,26 @@ class LauncherResult:
     paths: List[Path] = field(default_factory=list)
     config_path: Optional[Path] = None
     readme_path: Optional[Path] = None
+    warmup_path: Optional[Path] = None
     folder: Optional[Path] = None
     command: List[str] = field(default_factory=list)
     port: int = 8080
     alias: str = ""
     mmproj: bool = False
+    warmup: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "paths": [str(p) for p in self.paths],
             "config": str(self.config_path) if self.config_path else None,
             "readme": str(self.readme_path) if self.readme_path else None,
+            "warmup_script": str(self.warmup_path) if self.warmup_path else None,
             "folder": str(self.folder) if self.folder else None,
             "command": command_line(self.command),
             "port": self.port,
             "alias": self.alias,
             "mmproj": self.mmproj,
+            "warmup": self.warmup,
         }
 
 
@@ -46,6 +55,11 @@ def _sanitize_echo(text: str) -> str:
 
 def _bat_escape(text: str) -> str:
     return text.replace("%", "%%")
+
+
+def _ps_sq(text: str) -> str:
+    """Escape text for use inside a PowerShell single-quoted string."""
+    return text.replace("'", "''")
 
 
 def _sh_dq(text: str) -> str:
@@ -61,19 +75,102 @@ def _write_text(path: Path, content: str, newline: str) -> None:
         handle.write(content)
 
 
+def _apply_launcher_defaults(cfg: RunConfig, flags: ServerFlags, system: SystemInfo) -> RunConfig:
+    """Enable safe prompt-cache defaults in the generated launcher when supported."""
+    updates: Dict[str, Any] = {}
+    ram_gib = system.ram_gib or 0.0
+    if cfg.cache_ram is None and flags.cache_ram and ram_gib >= 24.0:
+        updates["cache_ram"] = "auto" if flags.cache_ram_auto else 1024
+    if cfg.ctx_checkpoints is None and flags.ctx_checkpoints and ram_gib >= 16.0:
+        updates["ctx_checkpoints"] = 12
+    return cfg.replace(**updates) if updates else cfg
+
+
+def _windows_warmup_script(
+    port: int,
+    title: str,
+    max_tokens: int = WARMUP_MAX_TOKENS,
+    timeout_s: int = WARMUP_TIMEOUT_S,
+) -> str:
+    """Render a PowerShell 5.1+ companion script that waits for /health and warms up the model."""
+    ready_title = _ps_sq(f"READY - {title}")
+    lines = [
+        "param(",
+        f"  [int]$Port = {port},",
+        f"  [int]$TimeoutSeconds = {timeout_s},",
+        f"  [int]$MaxTokens = {max_tokens}",
+        ")",
+        "$ErrorActionPreference = 'SilentlyContinue'",
+        "$ProgressPreference = 'SilentlyContinue'",
+        "$healthUrl = \"http://127.0.0.1:$Port/health\"",
+        "$chatUrl = \"http://127.0.0.1:$Port/v1/chat/completions\"",
+        "$deadline = (Get-Date).AddSeconds($TimeoutSeconds)",
+        "$serverSeen = $false",
+        "$ready = $false",
+        "",
+        "while ((Get-Date) -lt $deadline) {",
+        "  $proc = Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue",
+        "  if ($proc) { $serverSeen = $true } elseif ($serverSeen) { exit 0 }",
+        "  try {",
+        "    $resp = Invoke-WebRequest -UseBasicParsing -Uri $healthUrl -TimeoutSec 2",
+        "    if ($resp.StatusCode -eq 200) { $ready = $true; break }",
+        "  } catch {}",
+        "  Start-Sleep -Milliseconds 1000",
+        "}",
+        "if (-not $ready) { exit 0 }",
+        "",
+        "Write-Host ''",
+        "Write-Host '  [warmup] /health is up - warming up CUDA graphs, MoE cache and lazy pages ...' -ForegroundColor Cyan",
+        "$sw = [System.Diagnostics.Stopwatch]::StartNew()",
+        "$body = @{",
+        f"  messages = @(@{{ role = 'user'; content = '{_ps_sq(WARMUP_PROMPT)}' }})",
+        "  max_tokens = $MaxTokens",
+        "  temperature = 0",
+        "  stream = $false",
+        "  cache_prompt = $true",
+        "} | ConvertTo-Json -Depth 4 -Compress",
+        "try {",
+        "  $null = Invoke-RestMethod -Method Post -Uri $chatUrl -ContentType 'application/json' -Body $body -TimeoutSec 300",
+        "  $sw.Stop()",
+        "  $secs = [math]::Round($sw.Elapsed.TotalSeconds, 1)",
+        f"  try {{ [Console]::Title = '{ready_title}' }} catch {{}}",
+        "  Write-Host ''",
+        "  Write-Host '  ============================================================' -ForegroundColor Green",
+        "  Write-Host (\"   [READY] Warm-up complete in {0}s!\" -f $secs) -ForegroundColor Green",
+        "  Write-Host (\"   OpenCode URL : http://127.0.0.1:{0}/v1\" -f $Port) -ForegroundColor Green",
+        "  Write-Host '   First reply in OpenCode will now start right away.' -ForegroundColor Green",
+        "  Write-Host '  ============================================================' -ForegroundColor Green",
+        "  Write-Host ''",
+        "} catch {",
+        "  $sw.Stop()",
+        "  Write-Host ''",
+        "  Write-Host '  [warmup] Warning: warm-up request did not finish; server is still running.' -ForegroundColor Yellow",
+        "  Write-Host ''",
+        "}",
+    ]
+    return "\r\n".join(lines) + "\r\n"
+
+
 def _windows_launcher(
     report: BenchmarkReport,
+    launcher_cfg: RunConfig,
     args: Sequence[str],
     port: int,
     alias: str,
     mmproj: bool,
+    warmup_name: str = "warmup.ps1",
 ) -> str:
     model = report.model
     vendor = [str(p) for p in report.backend.vendor_dirs if p.is_dir()]
+    cache_bits = []
+    if launcher_cfg.cache_ram is not None and launcher_cfg.cache_ram != "":
+        cache_bits.append(f"cache-ram {launcher_cfg.cache_ram}")
+    if launcher_cfg.ctx_checkpoints is not None:
+        cache_bits.append(f"ctx-checkpoints {launcher_cfg.ctx_checkpoints}")
     lines = [
         "@echo off",
         "chcp 65001 >nul",
-        f"title llama.cpp - {_sanitize_echo(model.name)}",
+        f"title LOADING - llama.cpp - {_sanitize_echo(model.name)}",
         "setlocal EnableExtensions",
     ]
     if vendor:
@@ -83,9 +180,14 @@ def _windows_launcher(
         f"echo  {_sanitize_echo(model.name)}  ({_sanitize_echo(model.quant)})",
         f"echo  Model : {_sanitize_echo(str(model.path))}",
         f"echo  ID    : {_sanitize_echo(alias)}",
-        f"echo  URL   : http://127.0.0.1:{port}/v1",
-        f"echo  Config: {_sanitize_echo(report.best.describe())}",
+        f"echo  URL   : http://127.0.0.1:{port}/v1  (wait for [READY] below)",
+        f"echo  Config: {_sanitize_echo(launcher_cfg.describe())}",
+    ]
+    if cache_bits:
+        lines.append(f"echo  Cache : {_sanitize_echo(', '.join(cache_bits))}")
+    lines += [
         f"echo  Vision: {'on (projector on CPU)' if mmproj else 'off'}",
+        "echo  Warmup: automatic (set AUTOTUNE_NO_WARMUP=1 to skip)",
         "echo ============================================================",
         f"echo  Only one model can run at a time on port {port}.",
         "echo  Stop any other llama-server window before starting this one.",
@@ -95,10 +197,13 @@ def _windows_launcher(
         f"  echo [ERROR] Port {port} is already in use.",
         "  echo Stop the other server first. Only one model can run at a time.",
         "  echo.",
-        "  pause",
+        "  if not defined AUTOTUNE_NO_PAUSE pause",
         "  exit /b 1",
         ")",
         "echo.",
+        f'if not defined AUTOTUNE_NO_WARMUP if exist "%~dp0{warmup_name}" (',
+        f'  start "" /b powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0{warmup_name}" -Port {port}',
+        ")",
     ]
     cmdline = subprocess.list2cmdline(list(args)).replace("%", "%%")
     lines.append(cmdline)
@@ -109,14 +214,15 @@ def _windows_launcher(
         "  echo [ERROR] llama-server exited with code %RC%.",
         f"  echo Check that no other server is using port {port}.",
         ")",
-        "pause",
-        "endlocal",
+        "if not defined AUTOTUNE_NO_PAUSE pause",
+        "endlocal & exit /b %RC%",
     ]
     return "\r\n".join(lines) + "\r\n"
 
 
 def _posix_launcher(
     report: BenchmarkReport,
+    launcher_cfg: RunConfig,
     args: Sequence[str],
     port: int,
     alias: str,
@@ -124,6 +230,18 @@ def _posix_launcher(
 ) -> str:
     model = report.model
     vendor = [str(p) for p in report.backend.vendor_dirs if p.is_dir()]
+    cache_bits = []
+    if launcher_cfg.cache_ram is not None and launcher_cfg.cache_ram != "":
+        cache_bits.append(f"cache-ram {launcher_cfg.cache_ram}")
+    if launcher_cfg.ctx_checkpoints is not None:
+        cache_bits.append(f"ctx-checkpoints {launcher_cfg.ctx_checkpoints}")
+    warmup_payload = (
+        '{"messages":[{"role":"user","content":"'
+        + WARMUP_PROMPT
+        + '"}],"max_tokens":'
+        + str(WARMUP_MAX_TOKENS)
+        + ',"temperature":0,"stream":false,"cache_prompt":true}'
+    )
     lines = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
@@ -147,9 +265,14 @@ def _posix_launcher(
         "echo " + shlex.quote(f" {model.name}  ({model.quant})"),
         "echo " + shlex.quote(f" Model : {model.path}"),
         "echo " + shlex.quote(f" ID    : {alias}"),
-        "echo " + shlex.quote(f" URL   : http://127.0.0.1:{port}/v1"),
-        "echo " + shlex.quote(f" Config: {report.best.describe()}"),
+        "echo " + shlex.quote(f" URL   : http://127.0.0.1:{port}/v1  (wait for [READY] below)"),
+        "echo " + shlex.quote(f" Config: {launcher_cfg.describe()}"),
+    ]
+    if cache_bits:
+        lines.append("echo " + shlex.quote(f" Cache : {', '.join(cache_bits)}"))
+    lines += [
         "echo " + shlex.quote(f" Vision: {'on (projector on CPU)' if mmproj else 'off'}"),
+        "echo " + shlex.quote(" Warmup: automatic (set AUTOTUNE_NO_WARMUP=1 to skip)"),
         "echo " + shlex.quote("============================================================"),
         "echo " + shlex.quote(f" Only one model can run at a time on port {port}."),
         "echo " + shlex.quote(" Stop any other llama-server before starting this one."),
@@ -181,6 +304,43 @@ def _posix_launcher(
         "  exit 1",
         "fi",
         "",
+        "# Wait for /health and run one real warm-up request in the background.",
+        "# exec below preserves $$, so this helper exits automatically if llama-server stops.",
+        'PARENT_PID="$$"',
+        'if [[ -z "${AUTOTUNE_NO_WARMUP:-}" ]] && command -v curl >/dev/null 2>&1; then',
+        "  (",
+        f"    deadline=$((SECONDS + {WARMUP_TIMEOUT_S}))",
+        '    ready=0',
+        '    while (( SECONDS < deadline )); do',
+        '      kill -0 "$PARENT_PID" 2>/dev/null || exit 0',
+        f'      if curl -sf --max-time 2 "http://127.0.0.1:{port}/health" >/dev/null 2>&1; then',
+        "        ready=1",
+        "        break",
+        "      fi",
+        "      sleep 1",
+        "    done",
+        '    if (( ready == 1 )); then',
+        "      echo",
+        '      echo "  [warmup] /health is up - warming up CUDA graphs, MoE cache and lazy pages ..."',
+        "      t0=$SECONDS",
+        f'      if curl -sf --max-time 300 -H "Content-Type: application/json" --data-binary {shlex.quote(warmup_payload)} "http://127.0.0.1:{port}/v1/chat/completions" >/dev/null 2>&1; then',
+        "        elapsed=$((SECONDS - t0))",
+        "        echo",
+        '        echo "  ============================================================"',
+        '        echo "   [READY] Warm-up complete in ${elapsed}s!"',
+        f'        echo "   OpenCode URL : http://127.0.0.1:{port}/v1"',
+        '        echo "   First reply in OpenCode will now start right away."',
+        '        echo "  ============================================================"',
+        "        echo",
+        "      else",
+        "        echo",
+        '        echo "  [warmup] Warning: warm-up request did not finish; server is still running."',
+        "        echo",
+        "      fi",
+        "    fi",
+        "  ) &",
+        "fi",
+        "",
         "exec " + shlex.join(list(args)),
         "",
     ]
@@ -189,6 +349,7 @@ def _posix_launcher(
 
 def _readme_text(
     report: BenchmarkReport,
+    launcher_cfg: RunConfig,
     alias: str,
     port: int,
     mmproj: bool,
@@ -211,6 +372,9 @@ def _readme_text(
         "How to start",
         "------------",
         how,
+        "Wait until the [READY] banner appears before sending the first message in OpenCode.",
+        "The launcher automatically warms up CUDA graphs, MoE cache and lazy pages on startup.",
+        "(Set AUTOTUNE_NO_WARMUP=1 if you ever want to skip startup warm-up.)",
         "Keep the window open while OpenCode is using the model.",
         "Press Ctrl+C or close the window to stop the server.",
         "",
@@ -227,11 +391,17 @@ def _readme_text(
         "",
         "Configuration",
         "-------------",
-        f"Best config : {report.best.describe()}",
+        f"Best config : {launcher_cfg.describe()}",
         f"Context     : {report.ctx:,} tokens",
         f"Threads     : {report.threads} / {report.threads_batch}",
         f"Speed       : {speed}",
         f"Vision      : {'on (projector on CPU)' if mmproj else 'off'}",
+    ]
+    if launcher_cfg.cache_ram is not None and launcher_cfg.cache_ram != "":
+        lines.append(f"RAM cache   : {launcher_cfg.cache_ram}")
+    if launcher_cfg.ctx_checkpoints is not None:
+        lines.append(f"Checkpoints : {launcher_cfg.ctx_checkpoints}")
+    lines += [
         "",
         "OpenCode",
         "--------",
@@ -257,11 +427,12 @@ def generate_launchers(
     out_dir = Path(out_dir)
     alias = alias or report.model.alias
     flags = flags or report.backend.flags or ServerFlags()
+    launcher_cfg = _apply_launcher_defaults(report.best, flags, report.system)
     mmproj_used = bool(mmproj and report.model.mmproj and (flags.mmproj or not flags.raw))
     args = build_server_args(
         report.backend.server,
         report.model,
-        report.best,
+        launcher_cfg,
         report.ctx,
         port,
         alias,
@@ -278,14 +449,30 @@ def generate_launchers(
         alias=alias,
         mmproj=mmproj_used,
         folder=model_dir,
+        warmup=True,
     )
     if target == "windows":
-        content = _windows_launcher(report, args, port, alias, mmproj_used)
+        warmup_path = model_dir / "warmup.ps1"
+        _write_text(
+            warmup_path,
+            _windows_warmup_script(port=port, title=report.model.name),
+            "",
+        )
+        result.warmup_path = warmup_path
+        content = _windows_launcher(
+            report,
+            launcher_cfg,
+            args,
+            port,
+            alias,
+            mmproj_used,
+            warmup_name=warmup_path.name,
+        )
         path = model_dir / "model-server.bat"
         _write_text(path, content, "")
         launcher_name = path.name
     else:
-        content = _posix_launcher(report, args, port, alias, mmproj_used)
+        content = _posix_launcher(report, launcher_cfg, args, port, alias, mmproj_used)
         path = model_dir / "model-server.sh"
         _write_text(path, content, "\n")
         try:
@@ -298,7 +485,7 @@ def generate_launchers(
     readme_path = model_dir / "README.txt"
     _write_text(
         readme_path,
-        _readme_text(report, alias, port, mmproj_used, launcher_name),
+        _readme_text(report, launcher_cfg, alias, port, mmproj_used, launcher_name),
         "\r\n" if target == "windows" else "\n",
     )
     result.readme_path = readme_path
@@ -308,6 +495,10 @@ def generate_launchers(
         "port": port,
         "alias": alias,
         "mmproj": mmproj_used,
+        "warmup": True,
+        "warmup_script": str(result.warmup_path) if result.warmup_path else None,
+        "cache_ram": launcher_cfg.cache_ram,
+        "ctx_checkpoints": launcher_cfg.ctx_checkpoints,
         "command": command_line(args),
         "paths": [str(p) for p in result.paths],
         "readme": str(readme_path),
@@ -339,6 +530,7 @@ def print_summary(ui: Any, report: BenchmarkReport, result: LauncherResult) -> N
             else "not measured",
         ),
         ("Image input", "on (projector on CPU)" if result.mmproj else "off"),
+        ("Warm-up", "auto on server start (wait for [READY])" if result.warmup else "off"),
         ("Server folder", str(result.folder) if result.folder else "?"),
         ("Launcher", str(result.paths[0]) if result.paths else "?"),
         ("Report", str(result.config_path) if result.config_path else "?"),
@@ -350,7 +542,7 @@ def print_summary(ui: Any, report: BenchmarkReport, result: LauncherResult) -> N
         ui.hint(f"Start the server by double-clicking {launcher_name}.")
     else:
         ui.hint(f"Start the server by running ./{launcher_name}.")
-    ui.hint("Then connect with:")
+    ui.hint("Wait for the [READY] banner, then connect with:")
     ui.hint(f"  Base URL : http://127.0.0.1:{result.port}/v1")
     ui.hint("  API key  : local (anything)")
     ui.hint(f"  Model    : {result.alias}")

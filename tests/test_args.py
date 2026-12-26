@@ -121,6 +121,7 @@ class ServerFlagsTests(unittest.TestCase):
         self.assertTrue(flags.no_mmproj_offload)
         self.assertTrue(flags.kv_unified)
         self.assertTrue(flags.cache_ram)
+        self.assertTrue(flags.cache_ram_auto)
         self.assertTrue(flags.ctx_checkpoints)
         self.assertTrue(flags.no_context_shift)
         self.assertTrue(flags.no_webui is False)
