@@ -134,6 +134,10 @@ class Backend:
             base += 10
         if not system.gpus and self.kind in ("cpu", "system", "metal"):
             base += 20
+        # Prefer Unsloth builds within the same runtime tier (fused MoE/CUDA kernels
+        # and Windows mmap working-set release patches).
+        if "unsloth" in self.source.lower():
+            base += 5
         return (base, self.version, 1 if "avx2" in self.name.lower() else 0)
 
     def env(self) -> Dict[str, str]:
@@ -331,6 +335,82 @@ def _lmstudio_backends() -> List[Backend]:
     return found
 
 
+def _infer_kind_from_libs(directory: Path) -> Optional[str]:
+    """Infer runtime kind from shared libraries located beside llama-server."""
+    try:
+        names = [item.name.lower() for item in directory.iterdir() if item.is_file()]
+    except OSError:
+        return None
+    if any(n.startswith(("cudart64_13", "libcudart.so.13")) for n in names):
+        return "cuda13"
+    if any(n.startswith(("cudart64_12", "libcudart.so.12")) for n in names):
+        return "cuda12"
+    if any("ggml-cuda" in n or "cudart" in n for n in names):
+        return "cuda"
+    if any("ggml-metal" in n for n in names):
+        return "metal"
+    if any("ggml-vulkan" in n for n in names):
+        return "vulkan"
+    return None
+
+
+def _unsloth_backends(roots: Optional[Sequence[Path]] = None) -> List[Backend]:
+    """Discover llama-server binaries installed by Unsloth Desktop / Studio."""
+    if roots is not None:
+        search_roots = list(roots)
+    else:
+        home = Path.home()
+        search_roots = [
+            home / ".unsloth" / "llama.cpp",
+            home / ".unsloth" / "studio",
+        ]
+        if IS_WINDOWS:
+            local = os.environ.get("LOCALAPPDATA")
+            if local:
+                search_roots.append(Path(local) / "Unsloth")
+                search_roots.append(Path(local) / "Programs" / "Unsloth")
+        studio_home = os.environ.get("UNSLOTH_STUDIO_HOME")
+        if studio_home:
+            search_roots.append(Path(studio_home).expanduser())
+
+    pattern = "llama-server.exe" if IS_WINDOWS else "llama-server"
+    found: List[Backend] = []
+    seen = set()
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        try:
+            executables = list(root.rglob(pattern))
+        except OSError:
+            continue
+        for exe in executables:
+            if not exe.is_file():
+                continue
+            try:
+                key = str(exe.resolve()).lower()
+            except OSError:
+                key = str(exe).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            backend = _backend_from_exe(exe, "Unsloth")
+            lib_kind = _infer_kind_from_libs(exe.parent)
+            if lib_kind:
+                backend.kind = lib_kind
+            else:
+                path_kind = _kind_from_name(str(exe.parent))
+                if path_kind != "cpu":
+                    backend.kind = path_kind
+            if backend.name.lower() in ("release", "bin", "llama.cpp", "build"):
+                backend.name = f"unsloth-llama.cpp-{backend.kind}"
+            elif "unsloth" not in backend.name.lower():
+                backend.name = f"unsloth-{backend.name}"
+            if backend.version == (0, 0, 0):
+                backend.version = parse_build_version(str(exe))
+            found.append(backend)
+    return found
+
+
 def _downloaded_backends(root: Optional[Path] = None) -> List[Backend]:
     """Discover standalone llama.cpp runtimes downloaded by llamacpp-autotune."""
     base = root if root is not None else runtimes_dir()
@@ -372,6 +452,8 @@ def _downloaded_backends(root: Optional[Path] = None) -> List[Backend]:
         tag = str(meta.get("tag") or entry.name)
         name = str(meta.get("name") or entry.name)
         kind = str(meta.get("kind") or _kind_from_name(name))
+        meta_source = str(meta.get("source") or "").strip().lower()
+        source = "standalone (unsloth)" if meta_source == "unsloth" else "standalone"
         version = parse_build_version(tag)
         vendor_dirs = [exe.parent] if _has_shared_libs(exe.parent) else []
         found.append(
@@ -380,7 +462,7 @@ def _downloaded_backends(root: Optional[Path] = None) -> List[Backend]:
                 name=name,
                 kind=kind,
                 version=version,
-                source="standalone",
+                source=source,
                 vendor_dirs=vendor_dirs,
             )
         )
@@ -433,7 +515,7 @@ def _standalone_backends() -> List[Backend]:
 
 
 def find_backends(system: SystemInfo) -> List[Backend]:
-    all_backends = _lmstudio_backends() + _downloaded_backends() + _standalone_backends()
+    all_backends = _unsloth_backends() + _lmstudio_backends() + _downloaded_backends() + _standalone_backends()
     deduped: Dict[str, Backend] = {}
     for backend in all_backends:
         try:

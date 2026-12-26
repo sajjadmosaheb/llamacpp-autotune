@@ -13,7 +13,7 @@ No dependencies. Python 3.9+ standard library only, on Windows, Linux and macOS.
 
 ```text
 ╭──────────────────────────────────────────────────────────────────╮
-│  llama.cpp AUTOTUNE  v0.2.1                                      │
+│  llama.cpp AUTOTUNE  v0.3.0                                      │
 │  find the fastest local inference config for your hardware       │
 ╰──────────────────────────────────────────────────────────────────╯
 ```
@@ -61,19 +61,19 @@ This tool automates the whole loop: detect → scan → fit → benchmark → pi
 ## Features
 
 - **Double-click & standalone executable UX** — run the prebuilt standalone binary (`llamacpp-autotune-windows-x64.exe`, Linux, or macOS — no Python install needed) or `AUTOTUNE.bat` / `AUTOTUNE.sh` from source. Drag and drop a `.gguf` file or models folder directly onto the executable.
-- **Zero-friction standalone runtime** — if neither LM Studio nor `llama.cpp` is installed, offers to download the latest official `llama.cpp` release (plus matching `cudart` runtime DLLs on NVIDIA GPUs) automatically, or pass `--download-runtime`.
+- **Zero-friction standalone runtime** — if no runtime is installed, offers to download either the latest **official `ggml-org/llama.cpp`** release or **`unslothai/llama.cpp`** (self-contained CUDA 12/13 portable builds with fused MoE kernels and Windows mmap working-set fixes) automatically, or pass `--download-runtime --runtime-source unsloth`.
 - **Smart layered model discovery** — reads LM Studio configs (`~/.lmstudio/settings.json`, `%APPDATA%\LM Studio\settings.json`, `.lmstudio-home-pointer`), common LLM folders, and remembered user folders; falls back to a fast shallow drive scan (`AI/Models`, `GGUF`, `LLM`, …) and an interactive folder picker instead of exiting.
 - **Hardware detection** — OS, CPU, RAM, NVIDIA GPU name/VRAM/driver, CUDA version.
-- **Backend discovery** — finds `llama-server` from LM Studio runtimes, autotune-managed standalone downloads, and system installs; ranks CUDA 13 → CUDA 12 → Metal → generic CUDA → Vulkan → CPU; probes each binary with `--help`; wires up vendor library folders automatically.
+- **Backend discovery** — finds `llama-server` from **Unsloth Desktop/Studio** (`.unsloth`), LM Studio runtimes, autotune-managed standalone downloads, and system installs; ranks CUDA 13 → CUDA 12 → Metal → generic CUDA → Vulkan → CPU (preferring Unsloth builds within the same tier); probes each binary with `--help`; wires up vendor library folders automatically.
 - **GGUF scanner** — native metadata reader (does not load tensor data); lists architecture, quantization, layer/expert counts, trained context, MTP/NextN support, per-layer embedding (PLE) tables, chat-template reasoning efforts, and matching `mmproj` projectors; groups split shards; caches results.
-- **VRAM fit search** — binary-searches the smallest fitting `--n-cpu-moe` (MoE) or largest fitting `-ngl` (dense), requiring `--headroom-mib` plus a runtime reserve after loading.
-- **Measured MoE expert cache sweep** — when the model is MoE, the GPU has room, and the backend supports `--moe-cache-mib`, sizes a GPU expert cache from the free VRAM measured on the all-CPU sanity load, benchmarks `all experts on CPU + cache` against the static layer split, and retries with a 256 MiB smaller cache if a profile ends up tight.
-- **PLE offload autotuning** — only when the GGUF actually contains per-layer embedding tensors and the backend advertises `--override-tensor` and `--lazy-mode`, tests keeping PLE on the CPU (`-ot per_layer_token_embd=CPU -lzm on`) and keeps it only if it is faster.
-- **Speculative decoding sweep** — tests `none`, `draft-mtp` with draft limits `1` and `3` (when `--spec-draft-n-max` exists), `ngram-mod` (with its tuning flags when advertised), and the combination — only for flags the backend really supports.
-- **Real benchmark** — starts an isolated `llama-server`, sends a full-length warm-up request and then a measured `/v1/chat/completions` request, reads generation speed from server timings, rejects samples below the requested post-benchmark free VRAM, and validates the winner across 3 repeated runs (reporting true median throughput, standard deviation, and explicit validation status) while keeping every log.
-- **Optional thorough mode** — also tests KV cache type, flash attention, and thread counts.
+- **VRAM fit search & native `--fit` comparison** — binary-searches the smallest fitting `--n-cpu-moe` (MoE) or largest fitting `-ngl` (dense) with `--fit off` so auto-fit never conflicts, then benchmarks native `--fit on --fit-target ...` separately when supported.
+- **Measured MoE expert cache sweep** — tests a VRAM-sized `--moe-cache-mib` (down to 512 MiB on 8 GB cards), `--moe-cache-mib auto`, `--moe-cache-fit`, and hybrid CPU/GPU miss sharing (`--moe-cache-cpu-share`), retrying with a 256 MiB smaller cache if a profile ends up tight.
+- **PLE offload autotuning with cache re-sizing** — when the GGUF contains per-layer embedding tensors, tests `-ot per_layer_token_embd=CPU -lzm on --load-mode mmap` and re-sizes `--moe-cache-mib` if offloading frees extra VRAM.
+- **Speculative decoding sweep** — tests `none`, `draft-mtp` with draft limits `1`, `2`, and `3` (when `--spec-draft-n-max` exists), `ngram-mod`, and the combination — only for flags the backend really supports.
+- **Real benchmark** — starts an isolated `llama-server`, sends a full-length warm-up request and then a measured `/v1/chat/completions` request, reads both generation (`tok/s`) and prompt-processing (`pp tok/s`) speeds from server timings, rejects samples below the requested post-benchmark free VRAM, and validates the winner across 3 repeated runs (reporting true median throughput, standard deviation, and explicit validation status) while keeping every log.
+- **Optional thorough mode** — also tests KV cache type (`f16`), flash attention off, lower/higher thread counts, micro-batch size (`-ub 1024`), MTP probability cutoff (`--spec-draft-p-min 0.7`), and `--fit on --fit-target 2048` on 12+ GiB GPUs.
 - **Per-model server folder** — `autotune-out/<alias>/model-server.bat` (CRLF, UTF-8, pauses on exit, refuses to start if port 8080 is already in use) or `model-server.sh` (executable on Linux/macOS), plus `README.txt` and `report.json`.
-- **Image input on by default** — when an `mmproj*.gguf` sits next to the model, the launcher loads it with `--mmproj-device none` (CPU): no extra VRAM and no text-speed penalty. Disable with `--no-mmproj`.
+- **Image input on by default** — when an `mmproj*.gguf` sits next to the model, keeps the projector on CPU using `--no-mmproj-offload` (upstream/Unsloth) or `--mmproj-device none` (LM Studio): no extra VRAM and no text-speed penalty. Disable with `--no-mmproj`.
 - **OpenCode integration** — adds or updates a V2 `providers.local` entry, model limits, tool support, and reasoning variants derived from the model's chat template; JSONC-aware with automatic backups.
 - **Safety first** — never uses port 8080 for benchmarks, never kills processes, explains what to unload before testing, detects busy GPUs/servers, and supports a fully offline `--dry-run`.
 
@@ -351,7 +351,8 @@ python autotune.py --model qwen4 \
 | `--model TEXT` | interactive | Model path, name substring, or 1-based list index. Required with `--yes`. |
 | `--models-dir PATH` | auto | Extra folder to scan for GGUF files (repeatable). |
 | `--backend TEXT` | best detected | `llama-server` path or backend name substring. |
-| `--download-runtime` | off | Download and install the latest official standalone `llama.cpp` runtime (plus matching `cudart` DLLs on NVIDIA GPUs). |
+| `--download-runtime` | off | Download and install the latest standalone `llama.cpp` runtime (plus matching `cudart` DLLs when needed). |
+| `--runtime-source {official,unsloth}` | `official` | Release source for `--download-runtime` (`ggml-org/llama.cpp` or `unslothai/llama.cpp` portable CUDA/MoE builds). |
 | `--runtime-kind {auto,cuda,vulkan,cpu}` | `auto` | Preferred runtime flavor when downloading standalone `llama.cpp`. |
 | `--ctx N` | ask (32768) | Context length for benchmark and launcher. |
 | `--port N` | `8080` | Port written into the generated launcher (the wizard always uses 8080). |
@@ -363,7 +364,7 @@ python autotune.py --model qwen4 \
 | `--load-timeout SEC` | `600` | Seconds to wait for model load. |
 | `--gpu N` | `0` | GPU index (`CUDA_VISIBLE_DEVICES`). |
 | `--quick` | off | Fewer runs and speculative modes. |
-| `--thorough` | off | Also test KV f16, flash attention off, and lower thread counts. |
+| `--thorough` | off | Also test KV f16, flash attention off, thread counts (low & high), `-ub 1024`, `--spec-draft-p-min 0.7`, and `--fit-target 2048` (12+ GiB GPUs). |
 | `--extra-arg ARG` | none | Extra server token for every benchmark and launcher (repeatable). |
 | `--dry-run` | off | Do not start a server; generate an estimated launcher. |
 | `--force` | off | Benchmark even when the GPU looks busy. |
@@ -583,7 +584,7 @@ gh attestation verify llamacpp-autotune-windows-x64.zip -R sajjadmosaheb/llamacp
 ## Development
 
 ```bash
-# Run the test-suite (128 unit tests, no GPU/server required)
+# Run the test-suite (135 unit tests, no GPU/server required)
 python -m unittest discover -s tests -t . -v
 
 # Byte-compile everything
@@ -594,7 +595,7 @@ pip install pyinstaller
 python packaging/build_exe.py --mode onedir --zip
 
 # Generate winget manifests for a GitHub Release
-python packaging/generate_winget.py --version 0.2.1 --sha256 <SHA256>
+python packaging/generate_winget.py --version 0.3.0 --sha256 <SHA256>
 
 # Smoke-test the full pipeline without starting a server
 python autotune.py --model 1 --dry-run --yes --no-opencode --no-color

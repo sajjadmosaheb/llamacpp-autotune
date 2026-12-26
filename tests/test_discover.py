@@ -15,10 +15,12 @@ from llamacpp_autotune.discover import (
     _extract_dir_values,
     _lmstudio_homes,
     _probe_and_select,
+    _unsloth_backends,
     deep_scan_gguf_dirs,
     find_model_dirs,
     quick_scan_model_dirs,
 )
+from llamacpp_autotune.util import IS_WINDOWS
 from llamacpp_autotune.sysinfo import GPUInfo, SystemInfo
 
 
@@ -166,6 +168,31 @@ class ModelDirDiscoveryTests(unittest.TestCase):
 
         found = deep_scan_gguf_dirs(roots=[drive_d])
         self.assertEqual(found, [custom.resolve()])
+
+    def test_unsloth_backend_discovery_and_score_preference(self) -> None:
+        unsloth_root = self.tmp / ".unsloth" / "llama.cpp"
+        bin_dir = unsloth_root / "build" / "bin" / "Release"
+        bin_dir.mkdir(parents=True)
+        exe_name = "llama-server.exe" if IS_WINDOWS else "llama-server"
+        lib_name = "cudart64_13.dll" if IS_WINDOWS else "libcudart.so.13"
+        (bin_dir / exe_name).write_bytes(b"fake")
+        (bin_dir / lib_name).write_bytes(b"fake")
+
+        found = _unsloth_backends(roots=[unsloth_root])
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].source, "Unsloth")
+        self.assertEqual(found[0].kind, "cuda13")
+        self.assertIn(bin_dir, found[0].vendor_dirs)
+
+        lm_backend = Backend(
+            server=Path("lm/llama-server"),
+            name="lm-cuda13",
+            kind="cuda13",
+            version=(2, 86, 1),
+            source="LM Studio",
+        )
+        sys_info = make_system()
+        self.assertGreater(found[0].score(sys_info), lm_backend.score(sys_info))
 
 
 if __name__ == "__main__":

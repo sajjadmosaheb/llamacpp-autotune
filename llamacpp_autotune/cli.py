@@ -65,7 +65,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--download-runtime",
         action="store_true",
-        help="download the latest official standalone llama.cpp runtime for this hardware",
+        help="download the latest standalone llama.cpp runtime for this hardware",
+    )
+    parser.add_argument(
+        "--runtime-source",
+        choices=("official", "unsloth"),
+        default="official",
+        help="runtime release source for --download-runtime (official ggml-org or unslothai fork with CUDA/MoE patches)",
     )
     parser.add_argument(
         "--runtime-kind",
@@ -519,14 +525,17 @@ def _install_standalone_runtime(
     ui: UI,
     system: SystemInfo,
     prefer: str = "auto",
+    source: str = "official",
 ) -> None:
-    ui.status("fetching latest official llama.cpp release from GitHub ...")
+    label = "Unsloth llama.cpp" if source == "unsloth" else "official llama.cpp"
+    ui.status(f"fetching latest {label} release from GitHub ...")
     server_path, plan = download_runtime(
         system,
         prefer=None if prefer == "auto" else prefer,
+        source=source,
         progress=ui.download_progress,
     )
-    ui.ok(f"installed standalone llama.cpp {plan.tag} ({plan.kind}) -> {server_path.parent}")
+    ui.ok(f"installed standalone {label} {plan.tag} ({plan.kind}) -> {server_path.parent}")
 
 
 def _prompt_single_folder_or_file(ui: UI) -> Tuple[Optional[Path], Optional[Path]]:
@@ -628,7 +637,12 @@ def _run(args: argparse.Namespace, ui: UI) -> int:
             extra_dirs.append(maybe_file.parent)
 
     if args.download_runtime:
-        _install_standalone_runtime(ui, system, prefer=args.runtime_kind)
+        _install_standalone_runtime(
+            ui,
+            system,
+            prefer=args.runtime_kind,
+            source=args.runtime_source,
+        )
 
     ui.status("looking for backends, CUDA runtimes and GGUF folders ...")
     disc = discover(
@@ -645,14 +659,30 @@ def _run(args: argparse.Namespace, ui: UI) -> int:
     if not working:
         if _is_interactive(args):
             if not disc.backends:
-                ui.warn("No llama-server found on this machine (LM Studio / llama.cpp not detected).")
+                ui.warn("No llama-server found on this machine (Unsloth / LM Studio / llama.cpp not detected).")
             else:
                 ui.warn("Found llama-server binaries, but none of them could start.")
-            if ui.confirm(
-                "Download and install the latest official standalone llama.cpp runtime now?",
-                default=True,
-            ):
-                _install_standalone_runtime(ui, system, prefer=args.runtime_kind)
+            default_choice = 1 if system.gpus else 0
+            if args.runtime_source == "official" and not system.gpus:
+                default_choice = 0
+            elif args.runtime_source == "unsloth":
+                default_choice = 1
+            choices = [
+                "Download official llama.cpp (ggml-org/llama.cpp)",
+                "Download Unsloth llama.cpp (self-contained CUDA portable + fused MoE patches)",
+                "Cancel",
+            ]
+            # Recommend Unsloth on NVIDIA GPUs since it ships portable CUDA builds
+            # plus fused MoE kernels and Windows mmap working-set fixes.
+            pick = ui.menu("Install a standalone llama.cpp runtime?", choices, default=default_choice)
+            if pick in (0, 1):
+                chosen_source = "unsloth" if pick == 1 else "official"
+                _install_standalone_runtime(
+                    ui,
+                    system,
+                    prefer=args.runtime_kind,
+                    source=chosen_source,
+                )
                 disc = discover(
                     system,
                     extra_model_dirs=extra_dirs,
@@ -664,12 +694,12 @@ def _run(args: argparse.Namespace, ui: UI) -> int:
         if not working:
             if not disc.backends:
                 raise AutotuneError(
-                    "No llama-server found. Re-run with --download-runtime to install standalone llama.cpp, "
-                    "install LM Studio, or set LLAMA_SERVER=/path/to/llama-server."
+                    "No llama-server found. Re-run with --download-runtime (or --runtime-source unsloth) "
+                    "to install standalone llama.cpp, install Unsloth Desktop / LM Studio, or set LLAMA_SERVER."
                 )
             raise AutotuneError(
                 "Found llama-server binaries, but all of them failed to start. "
-                "Re-run with --download-runtime to install a standalone llama.cpp build, "
+                "Re-run with --download-runtime (or --runtime-source unsloth) to install a standalone build, "
                 "open LM Studio once so its runtimes are complete, or pass --backend."
             )
 
@@ -782,18 +812,36 @@ def _run(args: argparse.Namespace, ui: UI) -> int:
     if flags:
         if flags.n_cpu_moe:
             features.append("n-cpu-moe")
+        if flags.moe_cache:
+            features.append("moe-cache-auto" if flags.moe_cache_auto else "moe-cache")
+        if flags.moe_cache_fit:
+            features.append("moe-cache-fit")
+        if flags.moe_cache_cpu_share:
+            features.append("moe-cache-cpu-share")
+        if flags.fit:
+            features.append("fit")
         if flags.spec_type:
             features.append("spec-type")
+        if flags.spec_draft_n_max:
+            features.append("draft-n-max")
+        if flags.spec_draft_p_min:
+            features.append("draft-p-min")
         if flags.lazy_mode:
             features.append("lazy-mode")
-        if flags.moe_cache:
-            features.append("moe-cache")
         if flags.override_tensor:
             features.append("tensor-override")
         if flags.load_mode:
             features.append("load-mode")
-        if flags.spec_draft_n_max:
-            features.append("draft-n-max")
+        if flags.ubatch_size:
+            features.append("ubatch")
+        if flags.no_mmproj_offload:
+            features.append("no-mmproj-offload")
+        if flags.kv_unified:
+            features.append("kv-unified")
+        if flags.cache_ram:
+            features.append("cache-ram")
+        if flags.ctx_checkpoints:
+            features.append("ctx-checkpoints")
         if flags.jinja:
             features.append("jinja")
     ui.kv(

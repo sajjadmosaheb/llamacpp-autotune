@@ -46,7 +46,7 @@ RUNTIME_RESERVE_MIB = 256
 # reserve. 640 MiB covers a typical MTP head plus graphs on current builds;
 # a profile that still runs tight is retried with a smaller cache.
 MOE_CACHE_RESERVE_MIB = 640
-MIN_MOE_CACHE_MIB = 1024
+MIN_MOE_CACHE_MIB = 512
 MOE_CACHE_STEP_MIB = 256
 PLE_OVERRIDE = "per_layer_token_embd=CPU"
 
@@ -218,6 +218,7 @@ def moe_cache_budget(
     sanity_free_mib: Optional[int],
     headroom_mib: int,
     model_mib: float = 0.0,
+    reserve_mib: int = MOE_CACHE_RESERVE_MIB,
 ) -> Optional[int]:
     """Pick a --moe-cache-mib value that fits next to the runtime reserve.
 
@@ -228,7 +229,7 @@ def moe_cache_budget(
     """
     if not sanity_free_mib:
         return None
-    budget = int(sanity_free_mib) - int(headroom_mib) - MOE_CACHE_RESERVE_MIB
+    budget = int(sanity_free_mib) - int(headroom_mib) - int(reserve_mib)
     if model_mib:
         budget = min(budget, int(model_mib))
     if budget < MIN_MOE_CACHE_MIB:
@@ -259,6 +260,7 @@ def _spec_candidates(model: Model, flags: ServerFlags, quick: bool) -> List[Tupl
             candidates.append(("draft-mtp", 1))
         elif flags.spec_draft_n_max:
             candidates.append(("draft-mtp", 1))
+            candidates.append(("draft-mtp", 2))
             candidates.append(("draft-mtp", 3))
         else:
             candidates.append(("draft-mtp", None))
@@ -645,6 +647,10 @@ def run_benchmark(
     block_count = int(model.block_count)
 
     # ------------------------------------------------------------------ sanity
+    # Explicitly disable --fit on manual sweeps so builds that default to
+    # --fit on (e.g. upstream/Unsloth llama.cpp) do not silently override our
+    # probed -ncmoe / -ngl / --moe-cache-mib layout.
+    manual_fit = "off" if flags.fit else None
     ui.status("sanity check: loading the model ...")
     if model.is_moe:
         sanity = RunConfig(
@@ -655,6 +661,7 @@ def run_benchmark(
             flash_attn=True,
             threads=threads,
             threads_batch=threads_batch,
+            fit=manual_fit,
             extra=list(opts.extra),
             label="sanity",
         )
@@ -667,6 +674,7 @@ def run_benchmark(
             flash_attn=True,
             threads=threads,
             threads_batch=threads_batch,
+            fit=manual_fit,
             extra=list(opts.extra),
             label="sanity",
         )
@@ -687,6 +695,7 @@ def run_benchmark(
         flash_attn=True,
         threads=threads,
         threads_batch=threads_batch,
+        fit=manual_fit,
         extra=list(opts.extra),
     )
 
@@ -749,10 +758,12 @@ def run_benchmark(
         )
         if not (sample.error_kind == "oom" or tight):
             return None
-        if cfg.moe_cache_mib:
+        if isinstance(cfg.moe_cache_mib, int) and cfg.moe_cache_mib > 0:
             lower = cfg.moe_cache_mib - MOE_CACHE_STEP_MIB
             if lower >= MIN_MOE_CACHE_MIB:
                 return cfg.replace(moe_cache_mib=lower, label=f"{cfg.label or 'run'}-room")
+            return None
+        if cfg.moe_cache_mib == "auto" or cfg.moe_cache_fit or cfg.fit == "on":
             return None
         if model.is_moe and cfg.n_cpu_moe is not None and cfg.n_cpu_moe + 2 <= block_count:
             return cfg.replace(n_cpu_moe=cfg.n_cpu_moe + 2, label=f"{cfg.label or 'run'}-room")
@@ -781,23 +792,50 @@ def run_benchmark(
     # cache of CPU-resident experts (--moe-cache-mib). Size that cache from
     # the free VRAM measured after the all-CPU sanity load, then let the
     # benchmark decide whether the all-CPU + cache layout beats the static
-    # layer split.
+    # layer split. Also test auto cache / --moe-cache-fit / CPU miss sharing
+    # when advertised by llama-server --help.
     if (
         system.gpus
         and model.is_moe
-        and flags.moe_cache
+        and (flags.moe_cache or flags.moe_cache_fit)
         and best_cfg.n_gpu_layers != "0"
         and best_cfg.n_cpu_moe is not None
         and 0 < best_cfg.n_cpu_moe <= block_count
     ):
-        budget = moe_cache_budget(sanity_sample.vram_free_mib, opts.headroom_mib, model.size_bytes / MIB)
-        if budget:
-            ui.status(f"testing a GPU expert cache (--moe-cache-mib {budget}, sized from measured free VRAM) ...")
-            cfg = best_cfg.replace(
-                n_cpu_moe=block_count,
-                moe_cache_mib=budget,
-                label=f"cache-{budget}mib",
+        cache_candidates: List[RunConfig] = []
+        if flags.moe_cache:
+            budget = moe_cache_budget(sanity_sample.vram_free_mib, opts.headroom_mib, model.size_bytes / MIB)
+            if budget:
+                ui.status(f"testing a GPU expert cache (--moe-cache-mib {budget}, sized from measured free VRAM) ...")
+                cache_candidates.append(
+                    best_cfg.replace(
+                        n_cpu_moe=block_count,
+                        moe_cache_mib=budget,
+                        label=f"cache-{budget}mib",
+                    )
+                )
+            else:
+                ui.info("not enough free VRAM for a manual expert cache; keeping the static layer split.")
+            if flags.moe_cache_auto:
+                cache_candidates.append(
+                    best_cfg.replace(
+                        n_cpu_moe=block_count,
+                        moe_cache_mib="auto",
+                        label="cache-auto",
+                    )
+                )
+        if flags.moe_cache_fit:
+            cache_candidates.append(
+                best_cfg.replace(
+                    n_cpu_moe=None,
+                    moe_cache_mib=None,
+                    moe_cache_fit=True,
+                    label="moe-cache-fit",
+                )
             )
+        for cfg in cache_candidates:
+            if cfg.label != cache_candidates[0].label:
+                ui.status(f"testing {cfg.describe()} ...")
             cache_sample = run_with_retries(cfg)
             if _is_usable(cache_sample, opts.headroom_mib) and (
                 best.tok_s is None or (cache_sample.tok_s or 0.0) > best.tok_s
@@ -805,22 +843,76 @@ def run_benchmark(
                 best = cache_sample
                 best_cfg = cache_sample.config
                 ui.ok(f"expert cache wins: {best_cfg.describe()}")
-        else:
-            ui.info("not enough free VRAM for a useful expert cache; keeping the static layer split.")
+
+        if (
+            not opts.quick
+            and flags.moe_cache_cpu_share
+            and best_cfg.moe_cache_mib
+            and not best_cfg.moe_cache_fit
+        ):
+            ui.status("testing hybrid CPU/GPU expert cache miss sharing ...")
+            for share in (0.2, 0.4):
+                cfg = best_cfg.replace(
+                    moe_cache_cpu_share=share,
+                    label=f"cpu-share-{share:g}",
+                )
+                share_sample = run_with_retries(cfg)
+                if _is_usable(share_sample, opts.headroom_mib) and (
+                    best.tok_s is None or (share_sample.tok_s or 0.0) > best.tok_s
+                ):
+                    best = share_sample
+                    best_cfg = share_sample.config
+                    ui.ok(f"CPU cache share wins: {best_cfg.describe()}")
+
+    # ------------------------------------------------------------ auto-fit test
+    # Compare llama.cpp's native --fit on (as used by Unsloth Desktop) against
+    # our probed manual layout, without interfering with manual candidates.
+    if system.gpus and flags.fit and not opts.quick and best_cfg.n_gpu_layers != "0":
+        fit_target = max(opts.headroom_mib + RUNTIME_RESERVE_MIB, 1024)
+        ui.status(f"testing native auto-fit (--fit on --fit-target {fit_target}) ...")
+        fit_cfg = RunConfig(
+            n_cpu_moe=None,
+            n_gpu_layers="auto",
+            spec_type="none",
+            kv_type=best_cfg.kv_type,
+            flash_attn=best_cfg.flash_attn,
+            threads=best_cfg.threads,
+            threads_batch=best_cfg.threads_batch,
+            moe_cache_mib="auto" if (model.is_moe and flags.moe_cache_auto) else None,
+            fit="on",
+            fit_target=fit_target if flags.fit_target else None,
+            extra=list(opts.extra),
+            label="auto-fit",
+        )
+        fit_sample = ctx.run_once(fit_cfg, do_bench=True)
+        ctx.report(fit_sample)
+        if _is_usable(fit_sample, opts.headroom_mib) and (
+            best.tok_s is None or (fit_sample.tok_s or 0.0) > best.tok_s
+        ):
+            best = fit_sample
+            best_cfg = fit_sample.config
+            ui.ok(f"auto-fit wins: {best_cfg.describe()}")
 
     # ----------------------------------------------------------- PLE offload
     # Some MoE models (e.g. Qwen4) carry large per-layer token embedding
     # tables. llama.cpp can keep those tensors on the CPU (-ot ...=CPU) and
-    # load them lazily, which can free VRAM or avoid paging. Try it only when
-    # the GGUF actually contains PLE tensors and the backend has the flags.
+    # stream them lazily with mmap (--load-mode mmap -lzm on), which avoids
+    # blowing past RAM/VRAM on 32 GiB / 8 GiB machines. If PLE offload wins,
+    # re-size --moe-cache-mib to capture any newly freed VRAM.
     ple = _ple_candidate(model, flags)
     if ple is not None and system.gpus and best_cfg.n_gpu_layers != "0":
         override, lazy_mode = ple
-        if best_cfg.override_tensor != override or best_cfg.lazy_mode != lazy_mode:
+        load_mode = "mmap" if flags.load_mode else None
+        if (
+            best_cfg.override_tensor != override
+            or best_cfg.lazy_mode != lazy_mode
+            or (load_mode and best_cfg.load_mode != load_mode)
+        ):
             ui.status("per-layer embeddings detected; testing PLE offload to CPU ...")
             cfg = best_cfg.replace(
                 override_tensor=override,
                 lazy_mode=lazy_mode,
+                load_mode=load_mode,
                 label="ple-cpu",
             )
             ple_sample = run_with_retries(cfg)
@@ -830,6 +922,53 @@ def run_benchmark(
                 best = ple_sample
                 best_cfg = ple_sample.config
                 ui.ok(f"PLE offload wins: {best_cfg.describe()}")
+
+                if (
+                    model.is_moe
+                    and flags.moe_cache
+                    and not best_cfg.moe_cache_fit
+                    and best_cfg.fit != "on"
+                    and best_cfg.moe_cache_mib != "auto"
+                ):
+                    new_budget: Optional[int] = None
+                    if isinstance(best_cfg.moe_cache_mib, int) and ple_sample.vram_free_mib is not None:
+                        candidate = moe_cache_budget(
+                            best_cfg.moe_cache_mib + ple_sample.vram_free_mib,
+                            opts.headroom_mib,
+                            model.size_bytes / MIB,
+                        )
+                        if candidate and candidate >= best_cfg.moe_cache_mib + MOE_CACHE_STEP_MIB:
+                            new_budget = candidate
+                    elif best_cfg.moe_cache_mib is None:
+                        ple_sanity = ctx.run_once(
+                            best_cfg.replace(
+                                n_cpu_moe=block_count,
+                                moe_cache_mib=None,
+                                label="ple-sanity",
+                            ),
+                            do_bench=False,
+                        )
+                        ctx.report(ple_sanity)
+                        if ple_sanity.ok:
+                            new_budget = moe_cache_budget(
+                                ple_sanity.vram_free_mib,
+                                opts.headroom_mib,
+                                model.size_bytes / MIB,
+                            )
+                    if new_budget:
+                        ui.status(f"re-sizing MoE expert cache after PLE offload (--moe-cache-mib {new_budget}) ...")
+                        resize_cfg = best_cfg.replace(
+                            n_cpu_moe=block_count,
+                            moe_cache_mib=new_budget,
+                            label=f"ple-cache-{new_budget}mib",
+                        )
+                        resize_sample = run_with_retries(resize_cfg)
+                        if _is_usable(resize_sample, opts.headroom_mib) and (
+                            best.tok_s is None or (resize_sample.tok_s or 0.0) > best.tok_s
+                        ):
+                            best = resize_sample
+                            best_cfg = resize_sample.config
+                            ui.ok(f"resized cache wins: {best_cfg.describe()}")
 
     # --------------------------------------------------------------- spec sweep
     specs = _spec_candidates(model, flags, opts.quick)
@@ -851,14 +990,44 @@ def run_benchmark(
 
     # ---------------------------------------------------------- thorough sweep
     if opts.thorough:
-        ui.status("thorough mode: checking KV cache type, flash attention and thread count ...")
+        ui.status(
+            "thorough mode: checking KV type, flash attention, threads, ubatch, draft p-min and fit target ..."
+        )
         variants: List[RunConfig] = []
         if best_cfg.kv_type != "f16":
             variants.append(best_cfg.replace(kv_type="f16", label="kv-f16"))
         if best_cfg.flash_attn:
             variants.append(best_cfg.replace(flash_attn=False, label="fa-off"))
-        variants.append(best_cfg.replace(threads=max(2, threads - 2), label="threads-low"))
+        low_threads = max(2, (best_cfg.threads or threads) - 2)
+        if low_threads != (best_cfg.threads or threads):
+            variants.append(best_cfg.replace(threads=low_threads, label="threads-low"))
+        if system.physical_cores and system.physical_cores > (best_cfg.threads or threads):
+            variants.append(best_cfg.replace(threads=system.physical_cores, label="threads-high"))
         variants.append(best_cfg.replace(threads_batch=max(2, threads_batch - 4), label="batch-low"))
+        if flags.ubatch_size and best_cfg.ubatch_size != 1024:
+            variants.append(best_cfg.replace(ubatch_size=1024, label="ub-1024"))
+        if "draft-mtp" in best_cfg.spec_type and flags.spec_draft_p_min and best_cfg.spec_draft_p_min is None:
+            variants.append(best_cfg.replace(spec_draft_p_min=0.7, label="spec-pmin-0.7"))
+        gpu = system.primary_gpu
+        if (
+            gpu
+            and gpu.total_mib >= 12288
+            and flags.fit
+            and flags.fit_target
+            and best_cfg.fit_target != 2048
+        ):
+            variants.append(
+                best_cfg.replace(
+                    fit="on",
+                    fit_target=2048,
+                    n_cpu_moe=None,
+                    n_gpu_layers="auto",
+                    moe_cache_mib="auto" if (model.is_moe and flags.moe_cache_auto) else None,
+                    moe_cache_fit=False,
+                    moe_cache_cpu_share=None,
+                    label="auto-fit-2048",
+                )
+            )
         for cfg in variants:
             sample = ctx.run_once(cfg, do_bench=True)
             ctx.report(sample)
@@ -916,23 +1085,34 @@ def print_results(ui: Any, report: BenchmarkReport) -> None:
     usable.sort(key=lambda s: s.tok_s or 0.0, reverse=True)
     ui.section("results", "benchmark")
     if usable:
+        has_pp = any(s.prompt_tok_s for s in usable)
         rows = []
         for index, sample in enumerate(usable, start=1):
             cfg = sample.config
             label = cfg.describe()
             if sample is report.best_sample:
                 label = ui.green(label + "  ← best")
-            rows.append(
-                [
-                    str(index),
-                    label,
-                    f"{sample.tok_s:.1f}",
-                    f"{sample.load_s:.1f}s" if sample.load_s else "?",
-                    f"{sample.vram_free_mib} MiB" if sample.vram_free_mib is not None else "?",
-                    "ok",
-                ]
-            )
-        ui.table(["#", "configuration", "tok/s", "load", "VRAM free", "status"], rows, ["r", "l", "r", "r", "r", "l"])
+            row = [
+                str(index),
+                label,
+                f"{sample.tok_s:.1f}",
+            ]
+            if has_pp:
+                row.append(f"{sample.prompt_tok_s:.0f}" if sample.prompt_tok_s else "?")
+            row += [
+                f"{sample.load_s:.1f}s" if sample.load_s else "?",
+                f"{sample.vram_free_mib} MiB" if sample.vram_free_mib is not None else "?",
+                "ok",
+            ]
+            rows.append(row)
+        headers = ["#", "configuration", "tok/s"]
+        aligns = ["r", "l", "r"]
+        if has_pp:
+            headers.append("pp tok/s")
+            aligns.append("r")
+        headers += ["load", "VRAM free", "status"]
+        aligns += ["r", "r", "l"]
+        ui.table(headers, rows, aligns)
     failures = [s for s in report.attempts if not s.ok]
     if failures:
         ui.info(f"{len(failures)} probe(s) failed (OOM or unsupported flags); see logs for details.")

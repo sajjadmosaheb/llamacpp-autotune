@@ -12,6 +12,7 @@ from unittest import mock
 
 from llamacpp_autotune.discover import _downloaded_backends
 from llamacpp_autotune.runtime import (
+    _pick_release_with_binaries,
     download_runtime,
     extract_archive,
     parse_build_version,
@@ -142,7 +143,92 @@ class SelectReleaseAssetsTests(unittest.TestCase):
 
     def test_parse_build_version(self) -> None:
         self.assertEqual(parse_build_version("b5432"), (0, 5432, 0))
+        self.assertEqual(parse_build_version("b13656-mix-4a00bd3"), (0, 13656, 0))
         self.assertEqual(parse_build_version("2.86.1"), (2, 86, 1))
+
+    def test_pick_release_with_binaries_skips_empty_releases(self) -> None:
+        releases = [
+            {
+                "tag_name": "v1.2.0",
+                "assets": [{"name": "nightly-tag.txt", "browser_download_url": "https://example.invalid/t", "size": 10}],
+            },
+            {
+                "tag_name": "b13718",
+                "assets": [
+                    {
+                        "name": "llama-b13718-bin-win-cpu-x64.zip",
+                        "browser_download_url": "https://example.invalid/b13718.zip",
+                        "size": 1000,
+                    }
+                ],
+            },
+        ]
+        chosen = _pick_release_with_binaries(releases)
+        self.assertEqual(chosen["tag_name"], "b13718")
+
+    def test_unsloth_portable_release_selection(self) -> None:
+        unsloth_release = {
+            "tag_name": "b13656-mix-4a00bd3",
+            "assets": [
+                {
+                    "name": "app-b13656-mix-4a00bd3-windows-x64-cuda13-newer.zip",
+                    "browser_download_url": "https://example.invalid/cuda13-newer.zip",
+                    "size": 414_000_000,
+                },
+                {
+                    "name": "app-b13656-mix-4a00bd3-windows-x64-cuda13-portable.zip",
+                    "browser_download_url": "https://example.invalid/cuda13-portable.zip",
+                    "size": 573_000_000,
+                },
+                {
+                    "name": "app-b13656-mix-4a00bd3-windows-x64-cuda12-portable.zip",
+                    "browser_download_url": "https://example.invalid/cuda12-portable.zip",
+                    "size": 660_000_000,
+                },
+                {
+                    "name": "app-b13656-mix-4a00bd3-linux-x64-cuda13-portable.tar.gz",
+                    "browser_download_url": "https://example.invalid/linux-cuda13-portable.tar.gz",
+                    "size": 580_000_000,
+                },
+                {
+                    "name": "llama-b13656-mix-4a00bd3-bin-macos-arm64.tar.gz",
+                    "browser_download_url": "https://example.invalid/macos-arm64.tar.gz",
+                    "size": 12_000_000,
+                },
+            ],
+        }
+        win13 = select_release_assets(
+            unsloth_release,
+            make_system("Windows", "AMD64", True, "13.2"),
+            source="unsloth",
+        )
+        self.assertEqual(win13.kind, "cuda13")
+        self.assertEqual(win13.main_asset.name, "app-b13656-mix-4a00bd3-windows-x64-cuda13-portable.zip")
+        self.assertIsNone(win13.runtime_asset)
+
+        win12 = select_release_assets(
+            unsloth_release,
+            make_system("Windows", "AMD64", True, "12.8"),
+            source="unsloth",
+        )
+        self.assertEqual(win12.kind, "cuda12")
+        self.assertEqual(win12.main_asset.name, "app-b13656-mix-4a00bd3-windows-x64-cuda12-portable.zip")
+
+        linux13 = select_release_assets(
+            unsloth_release,
+            make_system("Linux", "x86_64", True, "13.2"),
+            source="unsloth",
+        )
+        self.assertEqual(linux13.kind, "cuda13")
+        self.assertEqual(linux13.main_asset.name, "app-b13656-mix-4a00bd3-linux-x64-cuda13-portable.tar.gz")
+
+        mac = select_release_assets(
+            unsloth_release,
+            make_system("Darwin", "arm64", False),
+            source="unsloth",
+        )
+        self.assertEqual(mac.kind, "metal")
+        self.assertEqual(mac.main_asset.name, "llama-b13656-mix-4a00bd3-bin-macos-arm64.tar.gz")
 
 
 class ArchiveSafetyTests(unittest.TestCase):

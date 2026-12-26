@@ -6,8 +6,8 @@ Only the latest release on the `main` branch is actively supported with security
 
 | Version | Supported |
 | --- | --- |
-| `0.2.x` | Yes |
-| `< 0.2.0` | No |
+| `0.3.x` | Yes |
+| `< 0.3.0` | No |
 
 ## Reporting a Vulnerability
 
@@ -25,7 +25,7 @@ Reports are acknowledged as promptly as possible, and fixes are released publicl
 `llamacpp-autotune` is a local-only hardware benchmarking and configuration tool:
 - It **does not** collect telemetry, analytics, or crash reports.
 - It **does not** transmit personal data, model weights, prompts, or local file paths to any remote server.
-- Network access only occurs when the user explicitly opts to download an official standalone `llama.cpp` runtime from GitHub Releases (`--download-runtime` or confirming the interactive download prompt). All benchmark requests go exclusively to `127.0.0.1`.
+- Network access only occurs when the user explicitly opts to download a standalone `llama.cpp` runtime from GitHub Releases (`ggml-org/llama.cpp` or `unslothai/llama.cpp`, via `--download-runtime` or confirming the interactive download prompt). All benchmark requests go exclusively to `127.0.0.1`.
 
 ## Code Signing Policy
 

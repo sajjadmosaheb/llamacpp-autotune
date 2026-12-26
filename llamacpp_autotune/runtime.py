@@ -1,4 +1,4 @@
-"""Download and manage standalone official llama.cpp runtimes (stdlib only)."""
+"""Download and manage standalone llama.cpp runtimes (official and Unsloth, stdlib only)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,8 @@ from . import __version__
 from .sysinfo import SystemInfo
 from .util import AutotuneError, IS_MACOS, IS_WINDOWS, cache_dir, write_json
 
-DEFAULT_RELEASE_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+DEFAULT_RELEASE_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
+UNSLOTH_RELEASE_API = "https://api.github.com/repos/unslothai/llama.cpp/releases/latest"
 
 CUDA_VER_RE = re.compile(r"cuda[-_]?(\d+(?:\.\d+)?)", re.IGNORECASE)
 BUILD_NUM_RE = re.compile(r"b(\d+)", re.IGNORECASE)
@@ -41,6 +42,7 @@ class ReleasePlan:
     main_asset: ReleaseAsset
     runtime_asset: Optional[ReleaseAsset] = None
     cuda_version: str = ""
+    source: str = "official"
 
     @property
     def total_bytes(self) -> int:
@@ -106,7 +108,12 @@ def _extract_assets(release: Dict[str, Any]) -> List[ReleaseAsset]:
 
 def _matches_platform(name: str, os_tag: str, arch_tag: str) -> bool:
     low = name.lower()
-    if f"-bin-{os_tag}-" not in low:
+    os_markers = {
+        "win": ("-bin-win-", "-windows-"),
+        "ubuntu": ("-bin-ubuntu-", "-linux-"),
+        "macos": ("-bin-macos-", "-macos-"),
+    }.get(os_tag, (f"-bin-{os_tag}-",))
+    if not any(marker in low for marker in os_markers):
         return False
     if arch_tag == "arm64":
         return "arm64" in low or "aarch64" in low
@@ -128,15 +135,27 @@ def _pick_cuda_asset(
     arch_tag: str,
     driver_cuda: str,
 ) -> Optional[Tuple[ReleaseAsset, Optional[ReleaseAsset], str, str]]:
-    candidates: List[Tuple[Tuple[int, int], str, ReleaseAsset]] = []
+    candidates: List[Tuple[Tuple[int, int], int, str, ReleaseAsset]] = []
     for asset in main_assets:
+        low = asset.name.lower()
         if not _matches_platform(asset.name, os_tag, arch_tag):
             continue
         match = CUDA_VER_RE.search(asset.name)
         if not match:
             continue
         ver_str = match.group(1)
-        candidates.append((_parse_ver(ver_str), ver_str, asset))
+        # Prefer self-contained "portable" archives (e.g. Unsloth CUDA builds),
+        # then "newer" / standard builds, avoiding "legacy" when a better build exists.
+        flavor_score = 0
+        if "portable" in low:
+            flavor_score = 30
+        elif "newer" in low:
+            flavor_score = 20
+        elif "older" in low:
+            flavor_score = 10
+        elif "legacy" in low:
+            flavor_score = -10
+        candidates.append((_parse_ver(ver_str), flavor_score, ver_str, asset))
     if not candidates:
         return None
 
@@ -144,14 +163,18 @@ def _pick_cuda_asset(
     if driver_ver > (0, 0):
         compatible = [item for item in candidates if item[0] <= driver_ver]
         if compatible:
-            compatible.sort(key=lambda item: item[0], reverse=True)
-            chosen_ver, ver_str, main_asset = compatible[0]
+            compatible.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            chosen_ver, _flavor, ver_str, main_asset = compatible[0]
         else:
             # Driver is older than every published CUDA build; do not pick an incompatible newer CUDA.
             return None
     else:
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        chosen_ver, ver_str, main_asset = candidates[0]
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        chosen_ver, _flavor, ver_str, main_asset = candidates[0]
+
+    # Self-contained portable archives already bundle the CUDA runtime libraries.
+    if "portable" in main_asset.name.lower():
+        return main_asset, None, _cuda_kind(chosen_ver), ver_str
 
     # Look for a matching cudart archive for the same OS, arch and CUDA version.
     runtime_asset: Optional[ReleaseAsset] = None
@@ -223,11 +246,12 @@ def select_release_assets(
     release: Dict[str, Any],
     system: SystemInfo,
     prefer: Optional[str] = None,
+    source: str = "official",
 ) -> ReleasePlan:
-    """Pick the best official llama.cpp release archive(s) for this machine."""
+    """Pick the best llama.cpp release archive(s) for this machine (official or Unsloth)."""
     tag = str(release.get("tag_name") or "latest").strip() or "latest"
     assets = _extract_assets(release)
-    main_assets = [a for a in assets if a.name.lower().startswith("llama-")]
+    main_assets = [a for a in assets if a.name.lower().startswith(("llama-", "app-"))]
     cudart_assets = [a for a in assets if a.name.lower().startswith("cudart-")]
 
     os_tag = _normalize_os(system)
@@ -237,8 +261,8 @@ def select_release_assets(
     if os_tag == "macos":
         asset = _pick_cpu_asset(main_assets, os_tag, arch_tag)
         if not asset:
-            raise AutotuneError(f"No official llama.cpp macOS ({arch_tag}) binary found in release {tag}.")
-        return ReleasePlan(tag=tag, kind="metal", main_asset=asset)
+            raise AutotuneError(f"No {source} llama.cpp macOS ({arch_tag}) binary found in release {tag}.")
+        return ReleasePlan(tag=tag, kind="metal", main_asset=asset, source=source)
 
     if pref in ("auto", "cuda") and system.gpus:
         picked = _pick_cuda_asset(main_assets, cudart_assets, os_tag, arch_tag, system.cuda_driver)
@@ -250,29 +274,53 @@ def select_release_assets(
                 main_asset=main_asset,
                 runtime_asset=runtime_asset,
                 cuda_version=cuda_ver,
+                source=source,
             )
         if pref == "cuda":
             raise AutotuneError(
-                f"No compatible CUDA binary found in llama.cpp release {tag} "
+                f"No compatible CUDA binary found in {source} llama.cpp release {tag} "
                 f"(driver CUDA: {system.cuda_driver or 'unknown'}). Try --runtime-kind vulkan or cpu."
             )
 
     if pref in ("auto", "vulkan"):
         vulkan = _pick_vulkan_asset(main_assets, os_tag, arch_tag)
         if vulkan:
-            return ReleasePlan(tag=tag, kind="vulkan", main_asset=vulkan)
+            return ReleasePlan(tag=tag, kind="vulkan", main_asset=vulkan, source=source)
         if pref == "vulkan":
-            raise AutotuneError(f"No Vulkan binary found in llama.cpp release {tag} for {os_tag}-{arch_tag}.")
+            raise AutotuneError(f"No Vulkan binary found in {source} llama.cpp release {tag} for {os_tag}-{arch_tag}.")
 
     cpu = _pick_cpu_asset(main_assets, os_tag, arch_tag)
     if cpu:
-        return ReleasePlan(tag=tag, kind="cpu", main_asset=cpu)
+        return ReleasePlan(tag=tag, kind="cpu", main_asset=cpu, source=source)
 
-    raise AutotuneError(f"No compatible llama.cpp binary found in release {tag} for {os_tag}-{arch_tag}.")
+    raise AutotuneError(f"No compatible {source} llama.cpp binary found in release {tag} for {os_tag}-{arch_tag}.")
 
 
-def fetch_latest_release(api_url: Optional[str] = None, timeout: float = 30) -> Dict[str, Any]:
-    url = api_url or os.environ.get("AUTOTUNE_LLAMA_RELEASE_URL") or DEFAULT_RELEASE_API
+def _pick_release_with_binaries(data: Any) -> Dict[str, Any]:
+    if isinstance(data, dict):
+        return data
+    if isinstance(data, list):
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            if item.get("draft"):
+                continue
+            if _extract_assets(item):
+                return item
+        for item in data:
+            if isinstance(item, dict) and _extract_assets(item):
+                return item
+        raise AutotuneError("No llama.cpp release with prebuilt binary archives was found.")
+    raise AutotuneError("Unexpected response from GitHub releases API.")
+
+
+def fetch_latest_release(
+    api_url: Optional[str] = None,
+    source: str = "official",
+    timeout: float = 30,
+) -> Dict[str, Any]:
+    default_url = UNSLOTH_RELEASE_API if source == "unsloth" else DEFAULT_RELEASE_API
+    url = api_url or os.environ.get("AUTOTUNE_LLAMA_RELEASE_URL") or default_url
     headers = {
         "User-Agent": f"llamacpp-autotune/{__version__}",
         "Accept": "application/vnd.github+json",
@@ -285,9 +333,7 @@ def fetch_latest_release(api_url: Optional[str] = None, timeout: float = 30) -> 
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8", "replace")
             data = json.loads(body)
-            if not isinstance(data, dict):
-                raise AutotuneError("Unexpected response from GitHub releases API.")
-            return data
+            return _pick_release_with_binaries(data)
     except urllib.error.HTTPError as exc:
         raise AutotuneError(f"Failed to query llama.cpp releases (HTTP {exc.code}): {exc.reason}") from None
     except urllib.error.URLError as exc:
@@ -421,21 +467,24 @@ def parse_build_version(tag: str) -> Tuple[int, int, int]:
 def download_runtime(
     system: SystemInfo,
     prefer: Optional[str] = None,
+    source: str = "official",
     dest_root: Optional[Path] = None,
     release: Optional[Dict[str, Any]] = None,
     progress: Optional[Callable[[int, int, str], None]] = None,
 ) -> Tuple[Path, ReleasePlan]:
-    """Download and install an official standalone llama.cpp runtime.
+    """Download and install a standalone llama.cpp runtime (official or Unsloth).
 
     Returns (llama_server_path, release_plan).
     """
-    rel = release if release is not None else fetch_latest_release()
-    plan = select_release_assets(rel, system, prefer=prefer)
+    clean_source = "unsloth" if str(source).lower() == "unsloth" else "official"
+    rel = release if release is not None else fetch_latest_release(source=clean_source)
+    plan = select_release_assets(rel, system, prefer=prefer, source=clean_source)
 
     root = Path(dest_root) if dest_root is not None else runtimes_dir()
     root.mkdir(parents=True, exist_ok=True)
     safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "-", plan.tag).strip("-") or "latest"
-    install_dir = root / f"llama.cpp-{safe_tag}-{plan.kind}"
+    prefix = "unsloth-llama.cpp" if clean_source == "unsloth" else "llama.cpp"
+    install_dir = root / f"{prefix}-{safe_tag}-{plan.kind}"
 
     with tempfile.TemporaryDirectory(prefix="autotune-dl-", dir=str(root)) as tmp_str:
         tmp_dir = Path(tmp_str)
@@ -484,10 +533,11 @@ def download_runtime(
     write_json(
         install_dir / "runtime-meta.json",
         {
+            "source": clean_source,
             "tag": plan.tag,
             "kind": plan.kind,
             "cuda_version": plan.cuda_version,
-            "name": f"llama.cpp-{plan.tag}-{plan.kind}",
+            "name": f"{prefix}-{plan.tag}-{plan.kind}",
             "server": str(installed_server.relative_to(install_dir)),
             "assets": [asset.name for asset in plan.assets],
         },

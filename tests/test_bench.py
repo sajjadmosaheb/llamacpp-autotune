@@ -111,6 +111,8 @@ class MoeCacheBudgetTests(unittest.TestCase):
         self.assertEqual(moe_cache_budget(3000, 512), 1792)
         self.assertEqual(moe_cache_budget(12541, 512, 5000.0), 4864)
         self.assertEqual(moe_cache_budget(12541, 4096), 7680)
+        # 8 GiB cards with ~1.9 GiB free after all-CPU load can now test a 512 MiB cache.
+        self.assertEqual(moe_cache_budget(1900, 512), 512)
 
     def test_budget_rejected_when_too_small_or_unknown(self) -> None:
         self.assertIsNone(moe_cache_budget(None, 512))
@@ -139,6 +141,7 @@ class SpecCandidateTests(unittest.TestCase):
             [
                 ("none", None),
                 ("draft-mtp", 1),
+                ("draft-mtp", 2),
                 ("draft-mtp", 3),
                 ("ngram-mod", None),
                 ("draft-mtp,ngram-mod", 1),
@@ -391,6 +394,89 @@ class RunBenchmarkSweepTests(unittest.TestCase):
         self.assertFalse(any(cfg.label == "ple-cpu" for cfg in seen))
         self.assertIsNone(report.best.override_tensor)
         self.assertIsNone(report.best.lazy_mode)
+
+    def test_unsloth_style_fit_auto_cache_cpu_share_and_ple_resize(self) -> None:
+        flags = ServerFlags.parse(
+            "--n-cpu-moe N --spec-type TYPE --spec-draft-n-max N --spec-draft-p-min P "
+            "--moe-cache-mib N|auto --moe-cache-cpu-share F --moe-cache-fit "
+            "--fit [on|off] --fit-target MiB -ub, --ubatch-size N "
+            "--override-tensor PATTERN -lzm, --lazy-mode MODE -lm, --load-mode MODE"
+        )
+        seen = []
+
+        def fake_run_once(ctx, cfg, do_bench=True):
+            seen.append(cfg)
+            result = BenchSample(ok=True, config=cfg)
+            label = cfg.label or ""
+            if label == "sanity":
+                result.vram_free_mib = 5000
+            elif label.startswith("probe-n"):
+                n = int(label[len("probe-n"):])
+                free = 500 + (n - 20) * 400
+                if free < ctx.opts.headroom_mib + 256:
+                    result.ok = False
+                    result.error_kind = "oom"
+                else:
+                    result.vram_free_mib = free
+            elif label == "cache-3840mib":
+                result.tok_s = 70.0
+                result.vram_free_mib = 1200
+            elif label == "cache-auto":
+                result.tok_s = 69.0
+                result.vram_free_mib = 1000
+            elif label == "moe-cache-fit":
+                result.tok_s = 68.0
+                result.vram_free_mib = 1000
+            elif label == "cpu-share-0.2":
+                result.tok_s = 74.0
+                result.vram_free_mib = 1200
+            elif label == "auto-fit":
+                result.tok_s = 72.0
+                result.vram_free_mib = 1200
+            elif label == "ple-cpu":
+                result.tok_s = 78.0
+                result.vram_free_mib = 3000  # PLE offload freed extra VRAM!
+            elif label.startswith("ple-cache-"):
+                result.tok_s = 82.0
+                result.vram_free_mib = 1200
+            elif cfg.spec_type == "draft-mtp" and cfg.spec_draft_n_max == 2:
+                result.tok_s = 94.0
+                result.vram_free_mib = 1000
+            else:
+                result.tok_s = 60.0
+                result.vram_free_mib = 1200
+            ctx.attempts.append(result)
+            return result
+
+        with mock.patch.object(BenchContext, "run_once", new=fake_run_once):
+            report = run_benchmark(
+                model(True, ple=True),
+                backend(flags),
+                test_system(),
+                self.options(),
+                SilentUI(),
+                port=8091,
+            )
+
+        labels = [cfg.label for cfg in seen]
+        # Manual probes must explicitly disable --fit.
+        sanity_cfg = next(cfg for cfg in seen if cfg.label == "sanity")
+        self.assertEqual(sanity_cfg.fit, "off")
+        self.assertIn("cache-auto", labels)
+        self.assertIn("moe-cache-fit", labels)
+        self.assertIn("cpu-share-0.2", labels)
+        self.assertIn("auto-fit", labels)
+        self.assertIn("ple-cpu", labels)
+        # PLE offload freed 3000 MiB on top of 3840 MiB cache -> resized cache probed!
+        self.assertTrue(any((l or "").startswith("ple-cache-") for l in labels))
+        ple_cfg = next(cfg for cfg in seen if cfg.label == "ple-cpu")
+        self.assertEqual(ple_cfg.load_mode, "mmap")
+        self.assertEqual(report.best.override_tensor, PLE_OVERRIDE)
+        self.assertEqual(report.best.load_mode, "mmap")
+        self.assertEqual(report.best.moe_cache_cpu_share, 0.2)
+        self.assertEqual(report.best.spec_type, "draft-mtp")
+        self.assertEqual(report.best.spec_draft_n_max, 2)
+        self.assertEqual(report.best_sample.tok_s, 94.0)
 
 
 class FinalValidationTests(unittest.TestCase):

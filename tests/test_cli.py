@@ -204,9 +204,10 @@ class ArgumentTests(unittest.TestCase):
         self.assertTrue(args.yes)
 
     def test_standalone_and_target_args(self) -> None:
-        args = parse_args(["E:\\AI\\Models", "--download-runtime", "--runtime-kind", "cuda"])
+        args = parse_args(["E:\\AI\\Models", "--download-runtime", "--runtime-source", "unsloth", "--runtime-kind", "cuda"])
         self.assertEqual(args.target, "E:\\AI\\Models")
         self.assertTrue(args.download_runtime)
+        self.assertEqual(args.runtime_source, "unsloth")
         self.assertEqual(args.runtime_kind, "cuda")
 
 
@@ -336,8 +337,11 @@ class StandaloneAndFallbackFlowTests(unittest.TestCase):
             mock.patch("llamacpp_autotune.cli.collect_system", return_value=make_system()),
             mock.patch("llamacpp_autotune.cli.discover", side_effect=discover_calls),
             mock.patch("llamacpp_autotune.cli._is_interactive", return_value=True),
-            mock.patch.object(ui, "confirm", return_value=True),
-            mock.patch("llamacpp_autotune.cli._install_standalone_runtime", side_effect=lambda *a, **kw: installed.append(True)),
+            mock.patch.object(ui, "menu", return_value=1),
+            mock.patch(
+                "llamacpp_autotune.cli._install_standalone_runtime",
+                side_effect=lambda *a, **kw: installed.append(kw.get("source")),
+            ),
             mock.patch("llamacpp_autotune.cli.port_in_use", return_value=False),
             mock.patch("llamacpp_autotune.cli.find_processes", return_value=[]),
             mock.patch("llamacpp_autotune.cli.gpu_compute_apps", return_value=[]),
@@ -345,7 +349,7 @@ class StandaloneAndFallbackFlowTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 code = _run(args, ui)
         self.assertEqual(code, 0)
-        self.assertEqual(installed, [True])
+        self.assertEqual(installed, ["unsloth"])
 
 
 if __name__ == "__main__":

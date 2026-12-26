@@ -8,7 +8,7 @@ import shlex
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Dict, List, Optional, Sequence, Set, Union
 
 from .models import Model
 from .sysinfo import SystemInfo
@@ -16,6 +16,7 @@ from .util import IS_WINDOWS
 
 _LONG_RE = re.compile(r"(?<![\w-])(--[a-zA-Z0-9][a-zA-Z0-9-]*)")
 _SHORT_RE = re.compile(r"(?<![\w-])(-[a-zA-Z]{1,4})(?=[\s,\[])")
+_MOE_CACHE_AUTO_RE = re.compile(r"--moe-cache-mib\b.{0,120}\bauto\b", re.IGNORECASE | re.DOTALL)
 
 
 @dataclass
@@ -65,6 +66,10 @@ class ServerFlags:
         return self.has("--mmproj-device")
 
     @property
+    def no_mmproj_offload(self) -> bool:
+        return self.has("--no-mmproj-offload")
+
+    @property
     def no_mmproj(self) -> bool:
         return self.has("--no-mmproj")
 
@@ -93,6 +98,18 @@ class ServerFlags:
         return self.has("--moe-cache-mib")
 
     @property
+    def moe_cache_auto(self) -> bool:
+        return self.moe_cache and bool(_MOE_CACHE_AUTO_RE.search(self.raw))
+
+    @property
+    def moe_cache_cpu_share(self) -> bool:
+        return self.has("--moe-cache-cpu-share")
+
+    @property
+    def moe_cache_fit(self) -> bool:
+        return self.has("--moe-cache-fit")
+
+    @property
     def override_tensor(self) -> bool:
         return self.has("--override-tensor", "-ot")
 
@@ -104,6 +121,42 @@ class ServerFlags:
     def spec_draft_n_max(self) -> bool:
         return self.has("--spec-draft-n-max")
 
+    @property
+    def spec_draft_p_min(self) -> bool:
+        return self.has("--spec-draft-p-min")
+
+    @property
+    def fit(self) -> bool:
+        return self.has("--fit", "-fit")
+
+    @property
+    def fit_target(self) -> bool:
+        return self.has("--fit-target", "-fitt")
+
+    @property
+    def ubatch_size(self) -> bool:
+        return self.has("--ubatch-size", "-ub")
+
+    @property
+    def batch_size(self) -> bool:
+        return self.has("--batch-size", "-b")
+
+    @property
+    def kv_unified(self) -> bool:
+        return self.has("--kv-unified", "-kvu")
+
+    @property
+    def cache_ram(self) -> bool:
+        return self.has("--cache-ram", "-cram")
+
+    @property
+    def ctx_checkpoints(self) -> bool:
+        return self.has("--ctx-checkpoints", "--swa-checkpoints", "-ctkc")
+
+    @property
+    def no_context_shift(self) -> bool:
+        return self.has("--no-context-shift")
+
 
 @dataclass
 class RunConfig:
@@ -114,24 +167,49 @@ class RunConfig:
     flash_attn: bool = True
     threads: Optional[int] = None
     threads_batch: Optional[int] = None
-    moe_cache_mib: Optional[int] = None
+    moe_cache_mib: Optional[Union[int, str]] = None
+    moe_cache_cpu_share: Optional[float] = None
+    moe_cache_fit: bool = False
     spec_draft_n_max: Optional[int] = None
+    spec_draft_p_min: Optional[float] = None
     override_tensor: Optional[str] = None
     lazy_mode: Optional[str] = None
     load_mode: Optional[str] = None
+    fit: Optional[str] = None
+    fit_target: Optional[int] = None
+    ubatch_size: Optional[int] = None
+    kv_unified: bool = False
+    cache_ram: Optional[Union[int, str]] = None
+    ctx_checkpoints: Optional[int] = None
+    no_context_shift: bool = False
     extra: List[str] = field(default_factory=list)
     label: str = ""
 
     def describe(self) -> str:
-        if self.n_cpu_moe is not None:
+        if self.fit == "on":
+            offload = f"fit on ({self.fit_target} MiB)" if self.fit_target is not None else "fit on"
+        elif self.moe_cache_fit:
+            offload = "moe-cache-fit"
+        elif self.n_cpu_moe is not None:
             offload = f"n-cpu-moe={self.n_cpu_moe}"
         else:
             offload = f"ngl={self.n_gpu_layers}"
         if self.moe_cache_mib:
-            offload += f" + cache {self.moe_cache_mib} MiB"
+            if isinstance(self.moe_cache_mib, str):
+                offload += f" + cache {self.moe_cache_mib}"
+            else:
+                offload += f" + cache {self.moe_cache_mib} MiB"
+        if self.moe_cache_cpu_share:
+            offload += f" (cpu-share {self.moe_cache_cpu_share:g})"
         spec = self.spec_type if self.spec_type != "none" else "no-spec"
-        if self.spec_draft_n_max is not None and "draft-mtp" in self.spec_type:
-            spec += f" (draft {self.spec_draft_n_max})"
+        if "draft-mtp" in self.spec_type:
+            extras = []
+            if self.spec_draft_n_max is not None:
+                extras.append(f"draft {self.spec_draft_n_max}")
+            if self.spec_draft_p_min is not None:
+                extras.append(f"p-min {self.spec_draft_p_min:g}")
+            if extras:
+                spec += f" ({', '.join(extras)})"
         parts = [offload, spec, f"kv {self.kv_type}"]
         if self.override_tensor:
             if "per_layer_token_embd" in self.override_tensor:
@@ -142,6 +220,12 @@ class RunConfig:
             parts.append(f"lazy {self.lazy_mode}")
         if self.load_mode:
             parts.append(f"load {self.load_mode}")
+        if self.ubatch_size is not None:
+            parts.append(f"ub {self.ubatch_size}")
+        if self.threads is not None:
+            # Show thread count only when non-default/explicitly labeled during sweeps.
+            if self.label and ("threads-" in self.label or self.label.startswith("t")):
+                parts.append(f"t {self.threads}")
         return " · ".join(parts)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -157,6 +241,13 @@ def thread_heuristic(system: SystemInfo) -> tuple:
     if physical <= 4:
         threads = max(2, physical)
         batch = max(threads, logical)
+    elif physical <= 6:
+        # 6-core non-hybrid CPUs (e.g. i5-12400): use all physical cores and leave HT slack.
+        threads = physical
+        batch = max(threads, logical - 2)
+    elif physical <= 8:
+        threads = physical - 2
+        batch = max(threads, logical - 4)
     else:
         threads = max(4, physical - 4)
         batch = max(threads, logical - 4)
@@ -183,17 +274,40 @@ def build_server_args(
         str(ctx),
         "-np",
         "1",
-        "-ngl",
-        str(cfg.n_gpu_layers),
     ]
-    if model.is_moe and cfg.n_cpu_moe is not None and flags.n_cpu_moe:
-        args += ["--n-cpu-moe", str(cfg.n_cpu_moe)]
-        if cfg.moe_cache_mib and flags.moe_cache:
-            args += ["--moe-cache-mib", str(cfg.moe_cache_mib)]
+    if cfg.fit == "on" and flags.fit:
+        args += ["--fit", "on"]
+        if cfg.fit_target is not None and flags.fit_target:
+            args += ["--fit-target", str(cfg.fit_target)]
+    else:
+        args += ["-ngl", str(cfg.n_gpu_layers)]
+        if cfg.fit == "off" and flags.fit:
+            args += ["--fit", "off"]
+    if model.is_moe and cfg.fit != "on":
+        if cfg.moe_cache_fit and flags.moe_cache_fit:
+            args.append("--moe-cache-fit")
+        elif cfg.n_cpu_moe is not None and flags.n_cpu_moe:
+            args += ["--n-cpu-moe", str(cfg.n_cpu_moe)]
+            if cfg.moe_cache_mib and flags.moe_cache:
+                args += ["--moe-cache-mib", str(cfg.moe_cache_mib)]
+            if cfg.moe_cache_cpu_share and cfg.moe_cache_cpu_share > 0 and flags.moe_cache_cpu_share:
+                args += ["--moe-cache-cpu-share", f"{cfg.moe_cache_cpu_share:g}"]
+    elif model.is_moe and cfg.fit == "on" and cfg.moe_cache_mib and flags.moe_cache:
+        args += ["--moe-cache-mib", str(cfg.moe_cache_mib)]
     if flags.flash_attn:
         args += ["-fa", "on" if cfg.flash_attn else "off"]
     if flags.cache_type and cfg.kv_type != "f16":
         args += ["-ctk", cfg.kv_type, "-ctv", cfg.kv_type]
+    if cfg.ubatch_size is not None and flags.ubatch_size:
+        args += ["-ub", str(cfg.ubatch_size)]
+    if cfg.kv_unified and flags.kv_unified:
+        args.append("--kv-unified")
+    if cfg.cache_ram is not None and cfg.cache_ram != "" and flags.cache_ram:
+        args += ["--cache-ram", str(cfg.cache_ram)]
+    if cfg.ctx_checkpoints is not None and flags.ctx_checkpoints:
+        args += ["--ctx-checkpoints", str(cfg.ctx_checkpoints)]
+    if cfg.no_context_shift and flags.no_context_shift:
+        args.append("--no-context-shift")
     if cfg.threads:
         args += ["-t", str(cfg.threads)]
     if cfg.threads_batch:
@@ -207,7 +321,10 @@ def build_server_args(
     if mmproj and model.mmproj and (flags.mmproj or not flags.raw):
         args += ["--mmproj", str(model.mmproj)]
         # Keep the projector on the CPU: no extra VRAM and no text-speed hit.
-        if flags.mmproj_device:
+        # Prefer upstream/Unsloth --no-mmproj-offload; fall back to LM Studio --mmproj-device none.
+        if flags.no_mmproj_offload:
+            args.append("--no-mmproj-offload")
+        elif flags.mmproj_device:
             args += ["--mmproj-device", "none"]
     elif flags.no_mmproj:
         args.append("--no-mmproj")
@@ -217,9 +334,12 @@ def build_server_args(
         args.append("--metrics")
     if cfg.spec_type and cfg.spec_type != "none" and flags.spec_type:
         args += ["--spec-type", cfg.spec_type]
-        if "draft-mtp" in cfg.spec_type and flags.spec_draft_n_max:
-            draft_max = cfg.spec_draft_n_max if cfg.spec_draft_n_max is not None else 3
-            args += ["--spec-draft-n-max", str(draft_max)]
+        if "draft-mtp" in cfg.spec_type:
+            if flags.spec_draft_n_max:
+                draft_max = cfg.spec_draft_n_max if cfg.spec_draft_n_max is not None else 2
+                args += ["--spec-draft-n-max", str(draft_max)]
+            if cfg.spec_draft_p_min is not None and flags.spec_draft_p_min:
+                args += ["--spec-draft-p-min", f"{cfg.spec_draft_p_min:g}"]
         if "ngram-mod" in cfg.spec_type:
             for flag, value in (
                 ("--spec-ngram-mod-n-match", "24"),
