@@ -102,6 +102,21 @@ def _windows_warmup_script(
         ")",
         "$ErrorActionPreference = 'SilentlyContinue'",
         "$ProgressPreference = 'SilentlyContinue'",
+        "# Disable Windows console QuickEdit mode so clicking the server window never freezes llama-server.",
+        "try {",
+        "  $sig = @'",
+        "[DllImport(\"kernel32.dll\", SetLastError = true)] public static extern IntPtr GetStdHandle(int nStdHandle);",
+        "[DllImport(\"kernel32.dll\", SetLastError = true)] public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);",
+        "[DllImport(\"kernel32.dll\", SetLastError = true)] public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);",
+        "'@",
+        "  $con = Add-Type -MemberDefinition $sig -Name 'AutotuneConsoleMode' -Namespace 'Win32' -PassThru",
+        "  $hIn = $con::GetStdHandle(-10)",
+        "  [uint32]$mode = 0",
+        "  if ($con::GetConsoleMode($hIn, [ref]$mode)) {",
+        "    $newMode = ($mode -band (-bnot 0x0040)) -bor 0x0080",
+        "    $null = $con::SetConsoleMode($hIn, $newMode)",
+        "  }",
+        "} catch {}",
         "$healthUrl = \"http://127.0.0.1:$Port/health\"",
         "$chatUrl = \"http://127.0.0.1:$Port/v1/chat/completions\"",
         "$deadline = (Get-Date).AddSeconds($TimeoutSeconds)",
@@ -185,6 +200,8 @@ def _windows_launcher(
     ]
     if cache_bits:
         lines.append(f"echo  Cache : {_sanitize_echo(', '.join(cache_bits))}")
+    if model.mtp_model and "draft-mtp" in launcher_cfg.spec_type:
+        lines.append(f"echo  MTP   : {_sanitize_echo(model.mtp_model.name)}")
     lines += [
         f"echo  Vision: {'on (projector on CPU)' if mmproj else 'off'}",
         "echo  Warmup: automatic (set AUTOTUNE_NO_WARMUP=1 to skip)",
@@ -270,6 +287,8 @@ def _posix_launcher(
     ]
     if cache_bits:
         lines.append("echo " + shlex.quote(f" Cache : {', '.join(cache_bits)}"))
+    if model.mtp_model and "draft-mtp" in launcher_cfg.spec_type:
+        lines.append("echo " + shlex.quote(f" MTP   : {model.mtp_model.name}"))
     lines += [
         "echo " + shlex.quote(f" Vision: {'on (projector on CPU)' if mmproj else 'off'}"),
         "echo " + shlex.quote(" Warmup: automatic (set AUTOTUNE_NO_WARMUP=1 to skip)"),

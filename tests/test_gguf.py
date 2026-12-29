@@ -6,7 +6,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from llamacpp_autotune.gguf import GGUFError, parse_efforts, quant_from_name, read_gguf
+from llamacpp_autotune.gguf import (
+    GGUFError,
+    parse_efforts,
+    parse_reasoning_toggle,
+    quant_from_name,
+    read_gguf,
+)
 from tests.gguf_writer import moe_metadata, moe_tensors, write_gguf
 
 
@@ -67,6 +73,28 @@ class GGUFReaderTests(unittest.TestCase):
 
     def test_parse_efforts_empty(self) -> None:
         self.assertEqual(parse_efforts(""), [])
+
+    def test_parse_efforts_jinja_list_and_comparisons(self) -> None:
+        list_tpl = "{% if reasoning_effort in ['low', 'medium', 'high'] %}ok{% endif %}"
+        self.assertEqual(parse_efforts(list_tpl), ["low", "medium", "high"])
+
+        cmp_tpl = (
+            "{% if reasoning_effort == 'high' %}H"
+            "{% elif reasoning_effort == 'low' %}L"
+            "{% elif reasoning_effort == 'max' %}raise_exception('bad')"
+            "{% endif %}"
+        )
+        self.assertEqual(parse_efforts(cmp_tpl), ["low", "high"])
+
+        dict_tpl = "{% set effort_budgets = {'high': 4096, 'low': 512, 'medium': 2048} %}"
+        self.assertEqual(parse_efforts(dict_tpl), ["low", "medium", "high"])
+
+    def test_parse_reasoning_toggle(self) -> None:
+        self.assertTrue(parse_reasoning_toggle("{% if enable_thinking %}<think>{% endif %}"))
+        self.assertTrue(parse_reasoning_toggle("[THINK]{{ msg.thinking }}[/THINK]"))
+        self.assertTrue(parse_reasoning_toggle("<|channel>thought\n"))
+        self.assertFalse(parse_reasoning_toggle("{% for m in messages %}{{ m.content }}{% endfor %}"))
+        self.assertFalse(parse_reasoning_toggle(""))
 
 
 if __name__ == "__main__":

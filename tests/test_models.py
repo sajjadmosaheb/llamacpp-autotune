@@ -107,6 +107,40 @@ class ModelScanTests(unittest.TestCase):
         scan = scan_models([self.tmp / "missing"], use_cache=False)
         self.assertEqual(scan.models, [])
 
+    def test_attaches_separate_mtp_sidecar_and_hides_it_from_list(self) -> None:
+        folder = self.tmp / "NemoChonk-Nano"
+        folder.mkdir()
+        base = write_gguf(
+            folder / "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+            moe_metadata("NemoChonk Nano"),
+            moe_tensors(),
+        )
+        mtp = write_gguf(
+            folder / "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+            moe_metadata("NemoChonk MTP"),
+            moe_tensors(),
+        )
+        mmproj = folder / "mmproj-F16.gguf"
+        mmproj.write_bytes(b"placeholder")
+
+        scan = scan_models([self.tmp], use_cache=False)
+        self.assertEqual(len(scan.models), 1)
+        model = scan.models[0]
+        self.assertEqual(model.path, base)
+        self.assertEqual(model.mtp_model, mtp)
+        self.assertEqual(model.mmproj, mmproj)
+        self.assertTrue(model.has_mtp)
+
+    def test_word_containing_mtp_is_not_treated_as_sidecar(self) -> None:
+        write_gguf(
+            self.tmp / "Attempt-7B-Q4_K_M.gguf",
+            moe_metadata("Attempt 7B"),
+            moe_tensors(),
+        )
+        scan = scan_models([self.tmp], use_cache=False)
+        self.assertEqual(len(scan.models), 1)
+        self.assertIsNone(scan.models[0].mtp_model)
+
 
 if __name__ == "__main__":
     unittest.main()

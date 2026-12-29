@@ -127,6 +127,10 @@ class ServerFlags:
         return self.has("--spec-draft-p-min")
 
     @property
+    def model_draft(self) -> bool:
+        return self.has("--model-draft", "-md")
+
+    @property
     def fit(self) -> bool:
         return self.has("--fit", "-fit")
 
@@ -340,6 +344,8 @@ def build_server_args(
     if cfg.spec_type and cfg.spec_type != "none" and flags.spec_type:
         args += ["--spec-type", cfg.spec_type]
         if "draft-mtp" in cfg.spec_type:
+            if model.mtp_model and (flags.model_draft or not flags.raw):
+                args += ["-md", str(model.mtp_model)]
             if flags.spec_draft_n_max:
                 draft_max = cfg.spec_draft_n_max if cfg.spec_draft_n_max is not None else 2
                 args += ["--spec-draft-n-max", str(draft_max)]

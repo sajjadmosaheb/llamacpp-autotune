@@ -30,7 +30,7 @@ from .discover import (
 )
 from .launcher import LauncherResult, generate_launchers, print_summary
 from .models import Model, ScanResult, scan_models
-from .opencode import add_model, find_config, load_config, strip_jsonc
+from .opencode import add_model, fetch_online_reasoning, find_config, load_config, strip_jsonc
 from .runtime import download_runtime
 from .sysinfo import SystemInfo, collect_system
 from .ui import C, UI, init_console, pick_folder_dialog
@@ -400,11 +400,12 @@ def _dry_run_report(
         else:
             n_gpu_layers = "0"
     flags = backend.flags
-    spec_draft_n_max = 1 if (model.has_mtp and flags and flags.spec_draft_n_max) else None
+    can_mtp = model.has_mtp and (model.mtp_model is None or (flags is not None and flags.model_draft))
+    spec_draft_n_max = 1 if (can_mtp and flags and flags.spec_draft_n_max) else None
     best = RunConfig(
         n_cpu_moe=n_cpu_moe,
         n_gpu_layers=n_gpu_layers,
-        spec_type="draft-mtp" if model.has_mtp else "none",
+        spec_type="draft-mtp" if can_mtp else "none",
         spec_draft_n_max=spec_draft_n_max,
         kv_type="q8_0",
         flash_attn=True,
@@ -475,6 +476,14 @@ def _open_code_section(
 
     output = min(16384, max(1024, report.ctx // 2))
     display_name = f"{model.name} {model.quant}".strip()
+    efforts = list(model.efforts)
+    reasoning_toggle = model.reasoning_toggle
+    if not efforts and not reasoning_toggle and model.repo_url:
+        online_efforts, online_toggle = fetch_online_reasoning(model.repo_url)
+        if online_efforts or online_toggle:
+            efforts = online_efforts
+            reasoning_toggle = online_toggle
+            ui.info(f"fetched reasoning variants from {model.repo_url}")
     path, backup, note, ref = add_model(
         scope=scope,
         port=port,
@@ -482,7 +491,8 @@ def _open_code_section(
         display_name=display_name,
         ctx=report.ctx,
         output=output,
-        efforts=model.efforts,
+        efforts=efforts,
+        reasoning_toggle=reasoning_toggle,
     )
     if backup:
         ui.info(f"backup: {backup}")
@@ -490,14 +500,16 @@ def _open_code_section(
         ui.warn(note)
     action = "updated" if existing else "added"
     ui.ok(f"{action} {ref} in {path}")
-    if model.efforts:
-        variants = [e for e in model.efforts if e not in ("off", "none")]
-        toggle = " + #none" if any(e in ("off", "none") for e in model.efforts) else ""
-        if variants:
-            ui.info("reasoning variants: " + ", ".join("#" + v for v in variants) + toggle)
-            ui.hint(f"  opencode run --model {ref}#xhigh \"...\"")
+    variants = [e for e in efforts if e not in ("off", "none")]
+    has_toggle = reasoning_toggle or any(e in ("off", "none") for e in efforts)
+    if variants:
+        toggle = " + #none" if has_toggle else ""
+        ui.info("reasoning variants: " + ", ".join("#" + v for v in variants) + toggle)
+        ui.hint(f'  opencode run --model {ref}#{variants[-1]} "..."')
+    elif has_toggle:
+        ui.info("reasoning: toggleable (#none to disable)")
     ui.hint("Pick it in OpenCode with /models, or use:")
-    ui.hint(f"  opencode run --model {ref} \"...\"")
+    ui.hint(f'  opencode run --model {ref} "..."')
 
 
 def _is_interactive(args: argparse.Namespace) -> bool:

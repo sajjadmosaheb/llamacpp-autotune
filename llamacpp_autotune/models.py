@@ -13,7 +13,8 @@ from .gguf import GGUFError, GGUFInfo, quant_from_name, read_gguf
 from .util import cache_dir, file_signature, human_bytes, human_params, slugify
 
 SHARD_RE = re.compile(r"^(?P<base>.+?)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
-CACHE_VERSION = 2
+_MTP_SIDECAR_RE = re.compile(r"(?:^|[-_.])mtp(?:[-_.]|$)", re.IGNORECASE)
+CACHE_VERSION = 3
 
 
 @dataclass
@@ -35,6 +36,9 @@ class Model:
     mmproj: Optional[Path] = None
     has_ple: bool = False
     error: str = ""
+    mtp_model: Optional[Path] = None
+    reasoning_toggle: bool = False
+    repo_url: str = ""
 
     @property
     def is_moe(self) -> bool:
@@ -89,11 +93,16 @@ class Model:
             rows.append(("Structure", layers))
         if self.context_length:
             rows.append(("Trained context", f"{self.context_length:,} tokens"))
-        rows.append(("MTP / NextN", "yes" if self.has_mtp else "no"))
+        if self.mtp_model:
+            rows.append(("MTP / NextN", f"yes (draft sidecar: {self.mtp_model.name})"))
+        else:
+            rows.append(("MTP / NextN", "yes" if self.has_mtp else "no"))
         if self.has_ple:
             rows.append(("Per-layer embeddings", "yes (large lazy table)"))
         if self.efforts:
             rows.append(("Reasoning efforts", ", ".join(self.efforts)))
+        elif self.reasoning_toggle:
+            rows.append(("Reasoning", "toggleable (on/off)"))
         if ctx:
             kv = self.kv_bytes(ctx, "q8_0")
             if kv:
@@ -119,6 +128,9 @@ class Model:
             "kv_bytes_per_token_f16": self.kv_bytes_per_token_f16,
             "mmproj": str(self.mmproj) if self.mmproj else None,
             "has_ple": self.has_ple,
+            "mtp_model": str(self.mtp_model) if self.mtp_model else None,
+            "reasoning_toggle": self.reasoning_toggle,
+            "repo_url": self.repo_url,
         }
 
     @classmethod
@@ -130,6 +142,7 @@ class Model:
         data: Dict[str, Any],
     ) -> "Model":
         mmproj = data.get("mmproj")
+        mtp_model = data.get("mtp_model")
         return cls(
             path=path,
             shards=shards,
@@ -147,6 +160,9 @@ class Model:
             kv_bytes_per_token_f16=data.get("kv_bytes_per_token_f16"),
             mmproj=Path(mmproj) if mmproj else None,
             has_ple=bool(data.get("has_ple")),
+            mtp_model=Path(mtp_model) if mtp_model else None,
+            reasoning_toggle=bool(data.get("reasoning_toggle")),
+            repo_url=str(data.get("repo_url") or ""),
         )
 
 
@@ -202,6 +218,54 @@ def _signatures(shards: Sequence[Path]) -> List[List[int]]:
             mtime, size = 0, 0
         result.append([mtime, size])
     return result
+
+
+def _is_mtp_gguf(path: Path) -> bool:
+    """True for separate MTP draft sidecars such as mtp-<Model>-Q8_0.gguf."""
+    return bool(_MTP_SIDECAR_RE.search(path.stem))
+
+
+def _is_sidecar_gguf(path: Path) -> bool:
+    """True for auxiliary GGUF files (mmproj, separate MTP draft) that are not standalone models."""
+    lower = path.name.lower()
+    if "mmproj" in lower:
+        return True
+    return _is_mtp_gguf(path)
+
+
+def _find_mtp_model(first: Path) -> Optional[Path]:
+    try:
+        candidates = [
+            p
+            for p in first.parent.iterdir()
+            if p.is_file()
+            and p.suffix.lower() == ".gguf"
+            and p != first
+            and "mmproj" not in p.name.lower()
+            and _is_mtp_gguf(p)
+        ]
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    base = first.stem.lower()
+    scored = []
+    for candidate in candidates:
+        # Strip leading "mtp-" / "mtp_" so "mtp-NemoChonk-..." aligns with "NemoChonk-...".
+        stem = re.sub(r"^mtp[-_.]", "", candidate.stem.lower())
+        score = 0
+        if base in stem or stem in base:
+            score += 10
+        common = 0
+        for a, b in zip(base, stem):
+            if a != b:
+                break
+            common += 1
+        scored.append((score + common, candidate))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return scored[0][1] if scored else None
 
 
 def _find_mmproj(first: Path) -> Optional[Path]:
@@ -284,7 +348,7 @@ def scan_models(
 
     for index, shards in enumerate(units, start=1):
         first = shards[0]
-        if "mmproj" in first.name.lower():
+        if _is_sidecar_gguf(first):
             continue
         if progress:
             progress(index, total, first.name)
@@ -322,6 +386,7 @@ def scan_models(
                         pass
                 if not param_count:
                     param_count = info.param_count
+            mtp_model = _find_mtp_model(first)
             model = Model(
                 path=first,
                 shards=list(shards),
@@ -334,11 +399,14 @@ def scan_models(
                 expert_used=info.expert_used,
                 context_length=info.context_length,
                 param_count=param_count or info.param_count,
-                has_mtp=info.has_mtp,
+                has_mtp=info.has_mtp or (mtp_model is not None),
                 efforts=info.efforts,
                 kv_bytes_per_token_f16=info.kv_bytes_per_token_f16,
                 mmproj=_find_mmproj(first),
                 has_ple=has_ple,
+                mtp_model=mtp_model,
+                reasoning_toggle=info.reasoning_toggle,
+                repo_url=info.repo_url,
             )
             result.models.append(model)
             new_cache[cache_key] = {"signatures": signatures, "data": model.to_cache()}

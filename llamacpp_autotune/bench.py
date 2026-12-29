@@ -255,7 +255,8 @@ def _spec_candidates(model: Model, flags: ServerFlags, quick: bool) -> List[Tupl
     candidates: List[Tuple[str, Optional[int]]] = [("none", None)]
     if not flags.spec_type:
         return candidates
-    if model.has_mtp:
+    can_mtp = model.has_mtp and (model.mtp_model is None or flags.model_draft)
+    if can_mtp:
         if quick:
             candidates.append(("draft-mtp", 1))
         elif flags.spec_draft_n_max:
@@ -264,9 +265,9 @@ def _spec_candidates(model: Model, flags: ServerFlags, quick: bool) -> List[Tupl
             candidates.append(("draft-mtp", 3))
         else:
             candidates.append(("draft-mtp", None))
-    if not (quick and model.has_mtp):
+    if not (quick and can_mtp):
         candidates.append(("ngram-mod", None))
-    if model.has_mtp and not quick:
+    if can_mtp and not quick:
         candidates.append(("draft-mtp,ngram-mod", 1 if flags.spec_draft_n_max else None))
     return candidates
 

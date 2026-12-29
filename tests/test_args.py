@@ -214,6 +214,35 @@ class BuildArgsTests(unittest.TestCase):
         self.assertEqual(args[args.index("--mmproj-device") + 1], "none")
         self.assertNotIn("--no-mmproj", args)
 
+    def test_separate_mtp_sidecar_emits_model_draft(self) -> None:
+        mtp = self.tmp / "mtp-NemoChonk-Q8_0.gguf"
+        mtp.write_bytes(b"x")
+        self.model.mtp_model = mtp
+        flags = ServerFlags.parse(HELP + "\n-md, --model-draft FNAME\n")
+        args = build_server_args(
+            Path("llama-server"),
+            self.model,
+            self.cfg,
+            32768,
+            8080,
+            "nemochonk",
+            flags,
+        )
+        self.assertEqual(args[args.index("--spec-type") + 1], "draft-mtp")
+        self.assertEqual(args[args.index("-md") + 1], str(mtp))
+
+        # Older llama-server without -md omits -md cleanly.
+        args_no_md = build_server_args(
+            Path("llama-server"),
+            self.model,
+            self.cfg,
+            32768,
+            8080,
+            "nemochonk",
+            self.flags,
+        )
+        self.assertNotIn("-md", args_no_md)
+
     def test_extra_args_propagate(self) -> None:
         cfg = self.cfg.replace(extra=["--cpu-range", "0-11", "--cpu-range-batch", "0-19"])
         args = build_server_args(

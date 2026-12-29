@@ -6,12 +6,16 @@ import json
 import os
 import re
 import shutil
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .gguf import parse_efforts, parse_reasoning_toggle
 from .util import AutotuneError, timestamp
 
 PROVIDER_PACKAGE = "@opencode/ai/providers/openai-compatible"
+_HF_REPO_RE = re.compile(r"huggingface\.co/([^/\s]+/[^/\s?#]+)", re.IGNORECASE)
 
 
 def strip_jsonc(text: str) -> str:
@@ -124,6 +128,47 @@ def find_config(scope: str = "global", cwd: Optional[Path] = None) -> Path:
     return folder / "opencode.jsonc"
 
 
+def fetch_online_reasoning(repo_url: str, timeout: float = 3.0) -> Tuple[List[str], bool]:
+    """Optional Hugging Face fallback when a GGUF lacks an embedded chat_template."""
+    if not repo_url:
+        return [], False
+    match = _HF_REPO_RE.search(repo_url)
+    if not match:
+        return [], False
+    repo_id = match.group(1).rstrip("/")
+    headers = {"User-Agent": "llamacpp-autotune"}
+
+    def _get(url: str) -> Optional[str]:
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if getattr(resp, "status", 200) != 200:
+                    return None
+                return resp.read(512 * 1024).decode("utf-8", errors="replace")
+        except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError, ValueError):
+            return None
+
+    template = _get(f"https://huggingface.co/{repo_id}/raw/main/chat_template.jinja")
+    if not template:
+        raw_cfg = _get(f"https://huggingface.co/{repo_id}/raw/main/tokenizer_config.json")
+        if raw_cfg:
+            try:
+                cfg = json.loads(raw_cfg)
+                if isinstance(cfg, dict):
+                    tpl = cfg.get("chat_template")
+                    if isinstance(tpl, str):
+                        template = tpl
+                    elif isinstance(tpl, list):
+                        template = "\n".join(
+                            str(item.get("template") or "") for item in tpl if isinstance(item, dict)
+                        )
+            except ValueError:
+                pass
+    if not template:
+        return [], False
+    return parse_efforts(template), parse_reasoning_toggle(template)
+
+
 def merge_model(
     config: Dict[str, Any],
     provider_id: str,
@@ -133,6 +178,7 @@ def merge_model(
     ctx: int,
     output: int,
     efforts: Sequence[str] = (),
+    reasoning_toggle: bool = False,
 ) -> Tuple[Dict[str, Any], Optional[str]]:
     if "provider" in config and "providers" not in config:
         raise AutotuneError(
@@ -183,11 +229,16 @@ def merge_model(
 
     efforts = list(efforts)
     levels = [level for level in efforts if level not in ("off", "none")]
+    has_off = any(level in ("off", "none") for level in efforts)
     if levels:
         reasoning: Dict[str, Any] = {"supported": True, "effort": levels}
-        if "off" in efforts or "none" in efforts:
+        if has_off or reasoning_toggle:
             reasoning["toggle"] = True
         capabilities["reasoning"] = reasoning
+    elif reasoning_toggle or has_off:
+        capabilities["reasoning"] = {"supported": True, "toggle": True}
+    else:
+        capabilities.pop("reasoning", None)
     models[model_id] = entry
     return config, note
 
@@ -216,6 +267,7 @@ def add_model(
     ctx: int,
     output: int,
     efforts: Sequence[str] = (),
+    reasoning_toggle: bool = False,
     provider_id: str = "local",
     cwd: Optional[Path] = None,
 ) -> Tuple[Path, Optional[Path], Optional[str], str]:
@@ -230,6 +282,7 @@ def add_model(
         ctx=ctx,
         output=output,
         efforts=efforts,
+        reasoning_toggle=reasoning_toggle,
     )
     backup = save_config(path, config)
     return path, backup, note, f"{provider_id}/{model_id}"

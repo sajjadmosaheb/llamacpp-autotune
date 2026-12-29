@@ -191,6 +191,60 @@ class SaveConfigTests(unittest.TestCase):
         self.assertEqual(find_config("project", cwd=tmp), tmp / "opencode.jsonc")
         self.assertEqual(find_config("project", cwd=tmp / "missing"), tmp / "missing" / "opencode.jsonc")
 
+    def test_toggle_only_and_clears_stale_reasoning(self) -> None:
+        merged, _ = merge_model(
+            {},
+            provider_id="local",
+            port=8080,
+            model_id="qwen3",
+            display_name="Qwen3",
+            ctx=32768,
+            output=16384,
+            efforts=[],
+            reasoning_toggle=True,
+        )
+        self.assertEqual(
+            merged["providers"]["local"]["models"]["qwen3"]["capabilities"]["reasoning"],
+            {"supported": True, "toggle": True},
+        )
+        # Re-merging without reasoning removes stale reasoning block.
+        merged2, _ = merge_model(
+            merged,
+            provider_id="local",
+            port=8080,
+            model_id="qwen3",
+            display_name="Qwen3",
+            ctx=32768,
+            output=16384,
+            efforts=[],
+            reasoning_toggle=False,
+        )
+        self.assertNotIn("reasoning", merged2["providers"]["local"]["models"]["qwen3"]["capabilities"])
+
+    def test_fetch_online_reasoning_from_hf(self) -> None:
+        from unittest import mock
+        from llamacpp_autotune.opencode import fetch_online_reasoning
+
+        class FakeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _n=-1):
+                return b"{% if reasoning_effort in ['low', 'medium', 'high'] %}<think>{% endif %}"
+
+        with mock.patch("urllib.request.urlopen", return_value=FakeResp()):
+            efforts, toggle = fetch_online_reasoning("https://huggingface.co/unsloth/NemoChonk-GGUF")
+        self.assertEqual(efforts, ["low", "medium", "high"])
+        self.assertTrue(toggle)
+
+        # Non-HF URLs return empty without network calls.
+        self.assertEqual(fetch_online_reasoning("https://example.com/model"), ([], False))
+
 
 if __name__ == "__main__":
     unittest.main()

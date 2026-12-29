@@ -222,6 +222,25 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn("--mmproj ", content)
         self.assertIn("--no-mmproj", content)
 
+    def test_windows_warmup_disables_quickedit_and_shows_mtp_sidecar(self) -> None:
+        mtp = self.tmp / "mtp-NemoChonk-Q8_0.gguf"
+        mtp.write_bytes(b"x")
+        self.report.model.mtp_model = mtp
+        self.report.backend.flags = ServerFlags.parse(HELP + "\n-md, --model-draft FNAME\n")
+        result = generate_launchers(
+            self.report,
+            out_dir=self.out,
+            port=8080,
+            alias="nemochonk",
+            target_os="windows",
+        )
+        bat = result.paths[0].read_text(encoding="utf-8")
+        self.assertIn("-md " + str(mtp), bat)
+        self.assertIn("MTP   : mtp-NemoChonk-Q8_0.gguf", bat)
+        warmup = result.warmup_path.read_text(encoding="utf-8")
+        self.assertIn("SetConsoleMode", warmup)
+        self.assertIn("0x0040", warmup)
+
     def test_linux_launcher(self) -> None:
         result = generate_launchers(
             self.report,

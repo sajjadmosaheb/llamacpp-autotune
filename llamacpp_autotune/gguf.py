@@ -10,7 +10,7 @@ import re
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 GGUF_MAGIC = b"GGUF"
 MAX_STRING = 64 * 1024 * 1024
@@ -288,8 +288,28 @@ class GGUFInfo:
         return any("per_layer_token_embd" in tensor.name.lower() for tensor in self.tensors)
 
     @property
+    def chat_template(self) -> str:
+        return str(self.metadata.get("tokenizer.chat_template") or "")
+
+    @property
     def efforts(self) -> List[str]:
-        return parse_efforts(str(self.metadata.get("tokenizer.chat_template") or ""))
+        return parse_efforts(self.chat_template)
+
+    @property
+    def reasoning_toggle(self) -> bool:
+        return parse_reasoning_toggle(self.chat_template)
+
+    @property
+    def repo_url(self) -> str:
+        for key in (
+            "general.repo_url",
+            "general.base_model.0.repo_url",
+            "general.url",
+        ):
+            val = self.metadata.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return ""
 
     @property
     def file_type(self) -> Optional[int]:
@@ -383,25 +403,88 @@ def quant_from_name(filename: str) -> str:
     return ""
 
 
+_EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max", "off", "none")
+_EFFORT_VAR = r"(?:reasoning_effort|thinking_level|thinking_effort|effort)"
+_EFFORT_IN_RE = re.compile(
+    rf"\b{_EFFORT_VAR}\s+(?:not\s+)?in\s*[\[\(]([^\]\)]+)[\]\)]",
+    re.IGNORECASE,
+)
+_EFFORT_CMP_RE = re.compile(
+    rf"\b{_EFFORT_VAR}\s*(?:==|!=)\s*['\"]([a-zA-Z0-9_-]+)['\"]",
+    re.IGNORECASE,
+)
+_EFFORT_DICT_RE = re.compile(
+    rf"\b(?:reasoning_effort|thinking_level|thinking_effort|effort)[a-zA-Z0-9_]*\s*=\s*\{{([^}}]+)\}}",
+    re.IGNORECASE | re.DOTALL,
+)
+_THINK_VAR_RE = re.compile(
+    r"\b(?:enable_thinking|is_thinking|thinking_mode|think_mode|enable_reasoning|reasoning_mode)\b",
+    re.IGNORECASE,
+)
+_THINK_TAGS = ("<think>", "[THINK]", "<|thought|>", "<|channel>thought")
+
+
 def parse_efforts(template: str) -> List[str]:
     if not template:
         return []
-    known = ("minimal", "low", "medium", "high", "xhigh", "max", "off", "none")
-    values: List[str] = []
+    known = set(_EFFORT_ORDER)
+
+    def _collect(tokens: Iterable[str]) -> List[str]:
+        out: List[str] = []
+        for raw in tokens:
+            tok = raw.strip().strip("'\" .").lower()
+            if tok in known and tok not in out:
+                out.append(tok)
+        return out
+
+    # 1. Explicit prose declaration ("Supported efforts are xhigh, high, low, off.")
     match = re.search(r"Supported efforts are\s+([^.\n]+)", template, re.IGNORECASE)
     if match:
-        for part in re.split(r",|\band\b", match.group(1)):
-            token = part.strip().strip("'\" .")
-            if token.lower() in known and token.lower() not in values:
-                values.append(token.lower())
-    if not values:
-        match = re.search(r"effort\s+not\s+in\s*\(([^)]+)\)", template, re.IGNORECASE)
-        if match:
-            for token in re.findall(r"['\"]([a-zA-Z]+)['\"]", match.group(1)):
-                token = token.lower()
-                if token in known and token not in values:
-                    values.append(token)
-    return values
+        values = _collect(re.split(r",|\band\b", match.group(1)))
+        if values:
+            return values
+
+    # 2. Membership checks: reasoning_effort [not] in ('low', 'medium', 'high') or [...]
+    in_tokens: List[str] = []
+    for m in _EFFORT_IN_RE.finditer(template):
+        in_tokens.extend(re.findall(r"['\"]([a-zA-Z0-9_-]+)['\"]", m.group(1)))
+    values = _collect(in_tokens)
+    if values:
+        return values
+
+    # 3. Dict/table definitions keyed by effort level: effort_map = {'low': ..., 'high': ...}
+    dict_tokens: List[str] = []
+    for m in _EFFORT_DICT_RE.finditer(template):
+        dict_tokens.extend(re.findall(r"['\"]([a-zA-Z0-9_-]+)['\"]\s*:", m.group(1)))
+    values = _collect(dict_tokens)
+    if values:
+        order = {name: idx for idx, name in enumerate(_EFFORT_ORDER)}
+        return sorted(values, key=lambda name: order[name])
+
+    # 4. Direct comparisons: reasoning_effort == 'high', thinking_level != 'none', ...
+    cmp_tokens: List[str] = []
+    for m in _EFFORT_CMP_RE.finditer(template):
+        # Skip validation guards that immediately raise an exception in the same Jinja branch.
+        after = template[m.end() : m.end() + 120]
+        branch_end = re.search(r"\{%-?\s*(?:elif|else|endif)\b", after, re.IGNORECASE)
+        if branch_end:
+            after = after[: branch_end.start()]
+        if "raise_exception" in after.lower():
+            continue
+        cmp_tokens.append(m.group(1))
+    values = _collect(cmp_tokens)
+    if values:
+        order = {name: idx for idx, name in enumerate(_EFFORT_ORDER)}
+        return sorted(values, key=lambda name: order[name])
+    return []
+
+
+def parse_reasoning_toggle(template: str) -> bool:
+    if not template:
+        return False
+    if _THINK_VAR_RE.search(template):
+        return True
+    return any(tag in template for tag in _THINK_TAGS)
 
 
 def read_gguf(path: Path, read_tensors: bool = True) -> GGUFInfo:
